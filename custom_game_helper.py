@@ -7,9 +7,12 @@
 
 配置（按顺序找）：命令行参数 → 同文件夹的 helper_config.json → 上一级 aram-bot 的 .env
 
-两种运行方式：
-- 打包后的 exe（build_exe.py，装了 pystray）：后台运行，不弹窗口，右下角托盘一个图标；
-- 直接用 Python 跑（或加 --console）：在命令行窗口里运行，适合调试。
+运行方式：
+- 便携版（发给群友的）：双击「对战助手.exe」后台运行，不弹窗口，右下角托盘一个图标。
+  「对战助手.exe」是 Python 官方的 pythonw.exe 改了名（带 Python 基金会的签名，开着「智能应用控制」的
+  电脑也能运行），这个源码在 runtime 文件夹里，由同一个文件夹里的 sitecustomize.py 启动；
+  打包见 aram-helper 仓库的 portable.py；
+- 用 pythonw 跑源码也是托盘模式；直接用 python 跑（或加 --console）：在命令行窗口里运行，适合调试。
 
 用法：
     python custom_game_helper.py                  # 正常运行
@@ -35,11 +38,21 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-# 打包成 exe 后，配置和记录文件放在 exe 旁边
-if getattr(sys, "frozen", False):
+# 三种运行方式，配置和记录文件放的地方不同：
+# - 便携版（发给群友的，aram-helper 仓库的 portable.py 打包）：「对战助手.exe」就是 Python 官方的 pythonw.exe
+#   改了名，这个源码在旁边的 runtime\ 里；配置和记录放在 exe 那一层文件夹
+# - 打包成 exe（旧版，PyInstaller）：放在 exe 旁边
+# - 直接用 Python 跑源码：放在源码旁边
+SCRIPT = Path(__file__).resolve()
+FROZEN = getattr(sys, "frozen", False)
+PORTABLE = (not FROZEN and SCRIPT.parent.name == "runtime"
+            and any(SCRIPT.parent.parent.glob("python3*._pth")))
+if FROZEN:
     HERE = Path(sys.executable).resolve().parent
+elif PORTABLE:
+    HERE = SCRIPT.parent.parent
 else:
-    HERE = Path(__file__).resolve().parent
+    HERE = SCRIPT.parent
 CONFIG_FILE = HERE / "helper_config.json"
 UA = "DiscordBot (aram-bot helper, 1.1)"   # Discord 会拦截默认的 Python UA
 STATE_FILE = HERE / "sent_games.json"          # 已经发过的对局，避免重复
@@ -51,7 +64,7 @@ COMMON_DIRS = [r"C:\Riot Games\League of Legends", r"D:\Riot Games\League of Leg
 
 APP_NAME = "对战助手（ARAM群专用）"
 # 版本号：每次发新版（scripts/publish_helper.py）前加一，格式 年.月.日.第几版
-HELPER_VERSION = "2026.11.29.1"
+HELPER_VERSION = "2026.11.30.1"
 # 去哪里看有没有新版本（helper_config.json 里的 update_url 可以换掉它）
 DEFAULT_UPDATE_URL = "https://github.com/KirinFeng/aram-helper/releases/latest/download/latest.json"
 LOG_FILE = HERE / "对战助手.log"
@@ -873,7 +886,7 @@ def update_url() -> str:
 
 
 def https_context() -> ssl.SSLContext:
-    """连 GitHub 用的证书：打包的 exe 里带了 certifi 的证书库。
+    """连 GitHub 用的证书：便携版和打包的 exe 里都带了 certifi 的证书库。
 
     只用 Windows 自带的证书时，有的电脑缺 GitHub 证书的上级证书，会报
     CERTIFICATE_VERIFY_FAILED（unable to get issuer certificate），检查更新就失败。"""
@@ -900,14 +913,19 @@ def news_text(news: list[dict], n: int = 4) -> str:
     return "\n\n".join(f"【{e['id']}】\n" + "\n".join(f"• {i}" for i in e["items"]) for e in news[:n])
 
 
-def check_update(url: str | None = None) -> dict | None:
-    """有比现在新的版本就返回它的说明（版本、下载地址、SHA-256），没有就是 None。"""
+def check_update(url: str | None = None, portable: bool | None = None) -> dict | None:
+    """有比现在新的版本就返回它的说明，没有就是 None。
+
+    latest.json 里 url / sha256 是旧版 exe 的下载地址和校验值；py_url / py_sha256 是便携版要换的源码。
+    便携版只认带 py_url 的版本说明（更早的 Release 只有 exe）。"""
+    portable = PORTABLE if portable is None else portable
     req = urllib.request.Request(url or update_url(), headers={"User-Agent": "aram-helper"})
     with urllib.request.urlopen(req, timeout=15, context=https_context()) as r:
-        manifest = json.loads(r.read().decode("utf-8"))
+        manifest = json.loads(r.read().decode("utf-8-sig"))
     if not all(isinstance(manifest.get(k), str) for k in ("version", "url", "sha256")):
         raise RuntimeError("版本说明格式不对")
-    if version_tuple(manifest["version"]) > version_tuple(HELPER_VERSION):
+    usable = not portable or all(isinstance(manifest.get(k), str) for k in ("py_url", "py_sha256"))
+    if usable and version_tuple(manifest["version"]) > version_tuple(HELPER_VERSION):
         UPDATE["manifest"] = manifest
         return manifest
     UPDATE["manifest"] = None
@@ -916,10 +934,25 @@ def check_update(url: str | None = None) -> dict | None:
 
 def download_update(manifest: dict, exe: Path) -> Path:
     """下载新版 exe 到旁边的临时文件，校验 SHA-256（防止下载不完整或被篡改），返回临时文件。"""
+    return download_verified(manifest["url"], manifest["sha256"], exe.with_name(exe.stem + ".new"))
+
+
+def update_source(manifest: dict, script: Path = SCRIPT) -> None:
+    """便携版更新：下载新的源码、校验，再换掉 runtime\\ 里的旧源码（运行中的 .py 可以直接覆盖）。"""
+    tmp = download_verified(manifest["py_url"], manifest["py_sha256"], script.with_name(script.name + ".new"))
+    try:
+        compile(tmp.read_bytes(), str(script), "exec")          # 万一文件坏了，别换上去以后打不开
+        os.replace(tmp, script)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def download_verified(url: str, sha256: str, tmp: Path) -> Path:
+    """下载到 tmp，校验 SHA-256（防止下载不完整或被篡改），返回 tmp。"""
     import hashlib
-    tmp = exe.with_name(exe.stem + ".new")
     h = hashlib.sha256()
-    req = urllib.request.Request(manifest["url"], headers={"User-Agent": "aram-helper"})
+    req = urllib.request.Request(url, headers={"User-Agent": "aram-helper"})
     with urllib.request.urlopen(req, timeout=60, context=https_context()) as r, open(tmp, "wb") as f:
         total = 0
         while chunk := r.read(1 << 16):
@@ -928,7 +961,7 @@ def download_update(manifest: dict, exe: Path) -> Path:
                 raise RuntimeError("下载的文件太大")
             h.update(chunk)
             f.write(chunk)
-    if h.hexdigest().lower() != manifest["sha256"].lower():
+    if h.hexdigest().lower() != sha256.lower():
         tmp.unlink(missing_ok=True)
         raise RuntimeError("下载的文件校验不对（可能没下载完整），请稍后再试")
     return tmp
@@ -948,7 +981,7 @@ def swap_exe(tmp: Path, exe: Path) -> None:
 
 def cleanup_old_exe() -> None:
     """新版启动后删掉上一版留下的 .old。"""
-    if getattr(sys, "frozen", False):
+    if FROZEN:
         exe = Path(sys.executable)
         try:
             exe.with_name(exe.stem + ".old").unlink(missing_ok=True)
@@ -957,10 +990,9 @@ def cleanup_old_exe() -> None:
 
 
 def restart_new(exe: Path) -> None:
-    """启动新版（它会先等这个进程退出，再接手）。"""
-    import os
-    subprocess.Popen([str(exe), "--after-update", str(os.getpid())], cwd=str(exe.parent),
-                     creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
+    """启动新版（它会先等这个进程退出，再接手）。便携版的 exe 是 pythonw.exe，要带上源码的路径。"""
+    cmd = [str(exe), *([str(SCRIPT)] if PORTABLE else []), "--after-update", str(os.getpid())]
+    subprocess.Popen(cmd, cwd=str(HERE), creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
 
 
 def wait_for_exit(pid: int, seconds: float = 20) -> None:
@@ -990,6 +1022,19 @@ def autostart_enabled() -> bool:
         return False
 
 
+def fix_autostart() -> None:
+    """开了开机自启，但记的不是现在这个程序（比如从旧版 exe 换成了便携版、或者挪了文件夹）：改成现在的。"""
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY) as k:
+            value = winreg.QueryValueEx(k, AUTOSTART_NAME)[0]
+    except OSError:
+        return
+    if (FROZEN or PORTABLE) and value != f'"{sys.executable}"':
+        set_autostart(True)
+        log(f"开机自启改成了 {sys.executable}（原来是 {value}）")
+
+
 def set_autostart(on: bool) -> None:
     """开机自动启动：只在当前用户的「启动项」里加 / 删一条，用户在托盘菜单里自己开关。"""
     import winreg
@@ -1001,25 +1046,6 @@ def set_autostart(on: bool) -> None:
                 winreg.DeleteValue(k, AUTOSTART_NAME)
             except OSError:
                 pass
-
-
-def make_icon_image(size: int = 64):
-    """托盘 / exe 图标：蓝色圆底上一个白色的「战」字。"""
-    from PIL import Image, ImageDraw, ImageFont
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    d.ellipse((1, 1, size - 2, size - 2), fill=(66, 135, 245), outline=(240, 190, 70),
-              width=max(2, size // 20))
-    font = None
-    for path in (r"C:\Windows\Fonts\msyhbd.ttc", r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\simhei.ttf"):
-        try:
-            font = ImageFont.truetype(path, int(size * 0.58))
-            break
-        except OSError:
-            continue
-    d.text((size / 2, size / 2), "战" if font else "A", fill="white", anchor="mm",
-           font=font or ImageFont.load_default(int(size * 0.6)))
-    return img
 
 
 def message_box(text: str, error: bool = True) -> None:
@@ -1278,9 +1304,473 @@ def switch_league_language(path: Path, simplified: bool) -> None:
             raise ValueError("没有原语言备份。请在 Riot 客户端中选择英文。")
 
 
+# ---------------------------------------------------------------- 托盘图标（只用 Windows 自带的接口）
+# 以前用 pystray + pillow，它们带的 DLL 没有签名，开着「智能应用控制」的电脑会拦；现在用 ctypes 直接调
+# Windows 的托盘接口（Shell_NotifyIconW），便携版里就只剩 Python 官方签过名的文件。
+# 图标是 scripts/make_helper_icon.py 画好的 .ico（蓝色圆底白色「战」字），改图标时重新跑那个脚本。
+ICON_ICO = base64.b64decode(
+    "AAABAAcAEBAAAAAAIABWAwAAdgAAABQUAAAAACAAbwQAAMwDAAAYGAAAAAAgAKYFAAA7CAAAICAAAAAAIAB4CAAA4Q0AACgoAAAA"
+    "ACAA2QoAAFkWAAAwMAAAAAAgAJcNAAAyIQAAQEAAAAAAIADDEwAAyS4AAIlQTkcNChoKAAAADUlIRFIAAAAQAAAAEAgGAAAAH/P/"
+    "YQAAAx1JREFUeJylk21olWUYx//XfT9vZ+dsnrOtYktmeAbZdGkuaDVmL2JCjoHKVGh+6IVUQgjkWF9iE4IyKVB86cO+RaJbY0Hz"
+    "g6ZTJ8qUppJzGmyjli8g29lj2zl7Xu8rnqck6INfuuGG+75uftd98f9fFwEAM4iIARDz9eQyOPXv/z6XfeNBsbwmen+yJD+5KDU+"
+    "AOtGF60ojABMzASi+AACYhgYaui8NLV210/51uTITBa2m4yiSJsF1GXGsKb8x0JT5cmv0Djc+Ygh7m6TaOth7/yq7mN2buPhkRZ4"
+    "AcKU7ghdKIQKCJSAD0tJAbl9aT+2pPf1Gq8ObkJPG0UfgC80dH6b39Px5bV1XpU1q6csonlPwFeAqQGCALsQQjHzLJf5uRdOGFvL"
+    "O/ZQ83An8Y3Uc4MTH17/+OYX0lSzorJUUtd7CXz0nYNzt0Ps3Wyirlrivq3wyx8hfhj2WGmlau/ST8LmxYdWCNh1O87a640wRCQK"
+    "CUFIWsDuFhO715koukDSBIbGQ7xcqyFhgPwAGLDXGxErJgrZ1SMztVyieaRYRI7E+9bdEEuqBF6qlajOCGx4UUd5irC8Rgcpl0bt"
+    "Wo5YMeVWLLTdBGkIROwEAF0Sjl8O0DfsxxHXZ3x/xcfoXYXJaYalhWLGKaGIFREgQHAC4JknCPvbrTjJN+9YWLlI4sApL75nnxJ4"
+    "s17GrkTrb/kBUWlO30lbRfaUVCUmUJ0hvNvl4OeJEMtrBMYfKJQmCFsadXza6+JOXkFqmiozihyxYnFy/MyyzBjNByYTK8w5wK/3"
+    "FX6bUihLEHJvGbGN+096aMxKfPCaxL2HBj9fMUYRK5AePfJ6us+TMhaPUxbQszOBrU16XLapEwZGA7Q36WhdqeFPh1mTwOoFfV7E"
+    "alQ/d4svnv58Z31/x/HJFm/wtqf3XAno2SotbqKDZ3w8nSYcaNfheuCjVxN+rqHfeKXi9GcR+28rX1jVfXQ6t/Hrqy1RJaEpHKFL"
+    "hZQJzPsCxdBShga5ra4fb1fu6zWa/2nl/w7TUH7trlPTrcmbM1k8dJMIGcg8bpj+7zj/BT9OeCuk3HtDAAAAAElFTkSuQmCCiVBO"
+    "Rw0KGgoAAAANSUhEUgAAABQAAAAUCAYAAACNiR0NAAAENklEQVR4nK2VW0wcVRjH/985c9lld7tlS9tQAeuiRg0VCkSkKKAkaJPy"
+    "YLQWEhPTGNMasQ3RB5WSxlSaeEm1gZj4og+Nl9hivMZ6aYIEaDcKpRZTUlOSEqRauXTZXXZ3Zs4cc2YrJda+eV7mYeb7nf/5f9/5"
+    "D2HFknI7JzoqgP1Mjn7UAjv0aCq9pmrRDhSq96v01KWAf24EeqKPKtu+BF5xr9XkFi3DPtnO6fGjQg5tanJQ0D0Sr6k5tVCPc/Eo"
+    "FrIh75t8M4E7w5O4N38AVeFYTMNsJ9WdPfFP7TIwt8sxIQcrOqfsyld7J9sxcKnCFS6kwQTjlBMgJEfW5S4nUMOGMdYe7UWJPrqP"
+    "7hvrlvIxTyktKxuoePkCmrt3DXeJRSuIkJbgCsIYg5SAK9XGEjqXYERYsIIipCXxbt0BXorvOql+7KDH8hQOlzVMWzX9O2OHnYyt"
+    "c7+WJZ+hQQLIWNJ7agzw6YQrSxIZW8KvCwj4pKnZ4v2avVqREWukLeM/MvlzlZ7Ornmr58JziGcDlKdnacnmeKPVQGeLgcsJib8W"
+    "JR64S8OR3T7sqNHxZpsPRREDJstQ3AqQqlUMxWJw4w+fTddu7p8pd1cbSa58UrL9BqEowvBQmYbaWzkcAYR8hMsJF4WrCU836lhI"
+    "c0TMJFe1iqFYDFa49eRCvRTeydThACIgZQE3RQivt5p4pslAMpM7uqkR+n5y4AKo2siRzlkiFUOxWNyKVE3Eo2QywVwwD6gaEDCA"
+    "3/5w0XBwyfNt/yOm15wXtxnY02ygOEJYt4pgC4KqVQzF0lJOcP18JghvNJQEutpRF0hbwGxCYvC8wGJaYttmDe+csDF03sHWuzWc"
+    "vuh6jRJSQDEUKydJjQcBWQfYWMBwZJcPN69lKC9h+Pp5P1b5gUPHLc9b9d2T9+t4ok5HQYg8b5VFy5yAlvwz4kt6Q6vmzNSA0nUM"
+    "X405ePtby2tMeQlHxgZmkxI763U0l2no+CCDsYsCeSZgCQ7FUCwWNuZH7ghPSnUDCBLi6hB/Purg0DeWd+RURsKnA7aTm8fuL7II"
+    "+gj3RDmytgtbclcxFIvBiH9cmz9A6jqtvNzRtQzVUaUansLP9vq9cREucGbKxQtbDbTV6khlAZ2DFEOxGFj4+Cb/ydONG86wBTsk"
+    "TC48n15qMfDpnhwk4AN+/d1FV18Whga8tsNEnkn4ZcrCohMSqlYxFEuj6hFbDpd1tJf29A/OHJZzaVNOz9n04SmJiRkXu5t0jE+7"
+    "6P3e8jZSTXuqQcfikoMfzmmyMJiSz97SA78x10HV4/b14TDUJeJ2EHmU4MpPFQSckTqWt7KOi9vWM0wnAiKzlMR79Qd49LpwuEF8"
+    "ufJafCkv1SRYkru2BXqweIx13N6LYja6j+pXxNd/BiwVdI9cyQXsRDyK+X8F7JbIACrDsRiXNwjY//MX8DcSI0Tij3t0YwAAAABJ"
+    "RU5ErkJggolQTkcNChoKAAAADUlIRFIAAAAYAAAAGAgGAAAA4Hc9+AAABW1JREFUeJy1ln9MlVUYx7/nnPe+971XYIACosj4kQPE"
+    "UHNp/UHij3LljJiiW4zYzBpGW3/1Y22sOTeXtdXWMksrV4Zr4uZIrfwBWKxyq0kR+CMUSUtFHCIX733vfd9zTnveyyVk1l91trt7"
+    "znPP+TzPeX6c5zJMGnpftWDrmiXNr39TlZ0RvPQ4JB6B6y+OSl8Wyf3CGYARPQuBo4Ph3C8ylxy4OvlsYrC7wbv3PZ1eOqvrFVcm"
+    "PXXBnpvVOTwfvSN5GIqmePvS/SOYndKPBak/o9DqHjDE6Kc9l8ten7vuo6HJSsYVaF0tGGuWN9tWLE8N2B93RSpyd55di86hUmUr"
+    "AwJggsf3SgVIQFvcxYL0Hv5s8X6UBU5cGo5YG9KWHW9NsMYVJLQOHyuvsYLWnh19DazpYqXr40pMMSKMQUFPuGx8pqE0R1gGtKO4"
+    "rMlvMTYVbNd22K5NfbijKcFkiUmofXmFZfK2xp5G/dWVcp1pjQrPUs3BGcDG+FoDSsfXBgc4U57sup0kH53RwbaUbmF2TC1LXtp6"
+    "gtgcPc36YntdapJhN23va2AEnx4YEa7i8JscqUEGn/g7TjQnWcAHhGyNkM09I+gMnSUGsYhJbM42Q+UZ3a/2OEtn7LlY6WZaIaFg"
+    "4HZUo+ZBE3vqLZTMFIjE4H1Kc4Qn27DExIaHTLyw0gfbARxlgM4Sg1jEJDa/dnx1VthN3vj+2WptcikSvqZrB0wg2WKwfIAQgGnE"
+    "fU+yaUkMOekM6xf70FhpIhLTYIzB5EoQi5jENrKsP6rO2eVpp4bmqKCwOQVOkA5GKHiKGiv9oAzq/F3i3WMxT0YxeP5TG1ur/bh2"
+    "S8PvY3AVAyUFsS7LsrQiq6OKbFrZOTxP28rQU4wIpJ7gcMRB564q3AwrGJyhLFd4stIcjqZNAWQkM8xMYwiaDLtOxDAtSYFYxCya"
+    "3rHSkMoq6R3JYwLgd6SijltPY3eHg6PdDo68GMSSYtOTk4uCuQL9NxRaT0v0/Clh+RiUZlQznJgy0yrhMWlmUoUmiogGAWJyrKBU"
+    "3PdJfobPvnPw9tcxRF14blm69TZ2f+t4we8dUDBE/CyxiEnsCVjKacB2NAqzOPY+F8Bj84S3+aVVpucOUkTAcFR7aVqQyfHyKhPV"
+    "iwzMzuKe4kS9jDNNEbtObwtZSr9REQVNoGQGRzgKfN8rMRLWKM7mKMrm8BnAYEgj6GfYtt6PackMb34Zw8kLEkn++HliEZPYXHD7"
+    "zOyUfi0BFc8bwKGFBg53uajbZeONwzFvHXUYboQ0+gaVV3C5Uzn2/uDgUKcLH2djRmp6pxQxiU0uOrIg9RdmcZcpcO8WbMxd5E9X"
+    "0psTXztSY839PiwujGda+xmJHa0OPm8IoH65DzFXQ4ODWMQkNh+wcw7MEl0370s/zcJuQDOmPAV0l/wMjtXzDTxwD/eUPbHQwFtP"
+    "+pE2hXKebsAwK50hO5V5MXClQkQGNLGISWw+fcXBgaAR+rC+uJnFFJcEp6ql72UlAu/UWnimwvSCd3VYezGp+yCCk+clCjM5Nq/x"
+    "e7f5sU96RjiaS2IRk9hcvwbe787dWuprv1Jb0GIMRpOlVq5X+gc7XdTttLHtUMzzfdtp16ve364pr6huhbVnecwFfuqLIqSSZU1e"
+    "i0EsYhL7rs/1sYFyXZA6KkIRYOg2g2kwJFmAGqsLSt3RKJCXwbAon3k10HY+KKtyO9jmOXc+13dtOO/1NbBPeivdgE+JFDPCKMGk"
+    "iid4Is8F04g4HEMRS4MJubG4xajP366dsF2bPLHh/FPL/NWuyN15Zi1OjbVMg4FRJtFItMyAcLFwag/fWLQf91r/0jLHlfyfTX+y"
+    "Epr/F39b/gLwthTPxJhr1AAAAABJRU5ErkJggolQTkcNChoKAAAADUlIRFIAAAAgAAAAIAgGAAAAc3p69AAACD9JREFUeJzNl2tw"
+    "VdUVx/97n8d95t6b5IZM0hBM6EAIxIYIAkJBFF99aQuEosZOkdBW7IxOp6394KQZZ9RpO7XTou2AxVqwxVAHkClaAVEqEByJQCBl"
+    "BGRIAzHkkuTe3Od57c7aJzekMdbphz7WzJm59+xz1m+tvf577X0Y/oUdOLBEXbr0bYt+t7S16Q+XvHxTUB26TRe52ZzbUyBEkXyQ"
+    "sQHHUS4azPN+0ors3dC/6nBrY6Mx3sdExia6KQTdb2GMtTrvvbouWlvY/aCPJ5sgMDPLo+hJl6E3HUXcDMjnw1oKZf4YKvy98Dox"
+    "8no64wS3dA1W/nbOVzbGhGjhQKtgDOJTAxAtLZy1tjr0u//NL6+L+oZa4A2Ut19uwGs9i9GZmGXHjCjLCQ+E477POISH5RDVY6Iu"
+    "dEq5q+Ig5pd3ANnU5Vgm0lpyy+6N431PGIAQLVxm3bYyXFMa3xQIGyuP/H0eNp2/3+pKzuIQ4B7FgMoscEZ0NyGaMEdwWEJFztbJ"
+    "q1MbPOU0T92qLph8FKm4vv1MX7h5TuP2eJ7xsQDESHRdr9xXNmVS3+t+v3790++vtXb23q0oHMyvpCWQQLJCE9ZTyMBoPG37YTsQ"
+    "95Ttsh+b/byaThsnL14pvbN2+Uu9Y2eCXas52JldawKVRd2HVK+37pH2VvPdoQatUE+OZMnz+vg4eCSesWMUCNmgEcSNkQ7zF/Nb"
+    "NCub7eweqFxYc/fmFD1OmnC9bl/JGYNTVtD9gi+gS/ixeINWrCdkxnJ6bchrogDyY44gsHtRwPQe+SBf5JN8E4NYxJSB0jJhjdvt"
+    "K3u/uCZcbC//yfFmmXlES8iautkAYT9DxM+gq+MzvTbm04CMCaRybkCcA6ZQQb7IJ/kmBrGIKdk0/X/b11Q01fPhmWOJRUWPHn8a"
+    "IXWY20KRU5szgYoihg0PeCX8V2+Y2H3clMCsARQX0JgHAQ/D1sMWjp6zsXqBil/vN9E75KDAx2TACrORsAqcZ+ofww2hdwbO56pr"
+    "ZizbMkBTL0pZ31q9oCC66VyTozKbjxdZPssCL6kdSGQEklkhs6VMCU5j0QKG792l4446Fb9s8mButSLHKRHySb6JQSxiSg20tbXp"
+    "IS31zaOXG0RXcib3KxlZu/FmO+7UV09i+Px0FfOnKrh+ModpC2QMd4zeemJXDpcGBSqLOVbcqCFruumQT/JNDGIRk9jqouJt81WF"
+    "TdtzafGI1CdQGWgK3UzuXaDJi+xCv8D9v8kgZ7ljmgIcPmvjka1Z+czLR01EgwxpI79ShGTsubRYzKs9OE2yA2zoziyPss54ne1R"
+    "DGWi7EdeldaXEBhKCQk7f0WgKMhGRhmml3H8bLUH5YUcIR/DxjVe/KXTwk//bCASYHAcDmpknfE6J8ujCrFVn5Ktv5iZjphRAp0b"
+    "n9hkqPZkvzto4qUjJm64TkHr13Rse8grNUBGAdA11kgbbOQW+daYKVk9mTJMUa/Uqwpzqi6nozCExjzI/VMAbESA+UYjBcndqTYs"
+    "t85SH1LlwGBK4M0uG91XHaQNgXN9DnoGBIIeJjXk+hSSRczqsFNFC70wYQThOGBMlTUaNcuBrF/WvHaPlqVhQQrtB9uy6I0LPLhE"
+    "x801CvriAk/uzklBbl7rRTIHbNhr4KO4gKq4QmVMSBYxie12mnFGWVMGc6sUPLBIg64yKNwtw303qbh9liJ7wu8PmTh81sGX6ik9"
+    "RfYEv87w3dt11E9RpK9jFxT8od1EWGVypsabSu06pCdLOYcQ1J1HejtlTwJruM51lLeqEo6qEvf3obM2PKqNgZTrmYJsWqhhxVw3"
+    "rz0nLPyx3UTIe60EQjAqowjpSWINqrbgF8r9sRqdmWJ8/fP9PZUTeHafieGskJmvv1WXwVFpSBM09WRhH8O6pe4Sfe+Cjad2G1KE"
+    "YxMnBrHK/TEQm2ds7/EKXy+iej9MoY3u8WPLQVN3oMvCayct7D9tSQ2MbjoCUmz5jYjs9CUHT75qIOgF4hlZ81EBEoNYxCQ2T4nI"
+    "614nJurCnZwOE/ltdKyRX1rX1P+pJedXBbXk0hBD8826C2HA5SGB9S9mUT2JY8u3fVi/TB/dwMg3MYhFTGLzd65+vd2yxQdf+MxB"
+    "eZKZ6JhIc0I7XDLrXvkAls1UsfU7PiypUaTKyXy6W7awD7ILrpqnymXr9hFa03CIRUxi88bGRiNhBl6YV97BaoOnnbTto53czXwE"
+    "RMp+qtGD577hwc/v9aAo4A4snKagPMJkSd4+Y8ssC/1MipC6If3v7HEwkAI8qoOU7QMxiEVMYnNSXp8ofd4YHo41f3YLt4QyWgMK"
+    "mtRLTeZzlRxzqhTMnqJAU92MdnZYsvd/f1tW9gRqOgT91i06Vs1zxfhhnyOblqslxSEGsYhJbP7WW0uU2tu2XI3nIj9cUPEu/2rZ"
+    "TnvQDEJhFlTuLi26SNE/asuhdUcO6ZwruLMfOXjoxSxOdDtQFSabDs2aR4UUIP3+6wc2/JqNq0YQ5JsYxCImsd09qm2lQieUof3L"
+    "/hSK6MsfPvSEeWSwQZtZMoy6So/M4I1TttxaKSjqDV6NyZbbP+xuTJR5MifkWYB2Qp/OsOeEiW2Hs8gghIZQh/nswse1xJDxSuTW"
+    "fSvyTPZJh9JH21vNQwMNmg/DcioDXmV02VF7dgT1BDYKzy9ZCsKjMuiKI/tHjhV8+qGU0QL9cQtm3LN5+GJ/6R1WLnuSol09eYfF"
+    "tYDQ9IC7QAQJTcCvQ24wY+FuIgJhr3Dhlh9CCYgV5Tus5xY+rpFP8k0MYuW/kth/4sOETr0z/t0Pk/+LTzPkg/hffpyOtf/G5/k/"
+    "AH1KwkT5BMhuAAAAAElFTkSuQmCCiVBORw0KGgoAAAANSUhEUgAAACgAAAAoCAYAAACM/rhtAAAKoElEQVR4nNWZe3BVxR3Hv7t7"
+    "7j33JvcmNwkxBEgVeWiCKRRaQauGVFoLqNQ/grX9R0vr+Bhn2tpWax1bbe3gOHWmZWqtVWHa0VYzHSqiVAVD1KJQQSmSaAURMYSY"
+    "d+7zPHa389uTm9w8kOg/HX4zO9zcu+f8Pvvb32sXhqkJa2lpEI2NrX7+i75Xmj4nPediweUSpmQth3cmZ6yYflNapxVCRzUX7VKJ"
+    "vSJkv1J+cfOH+WdbWhqsxsZWCUCfUvGpJmj9c87Y3Yo+dz3VEItML/sGZ863wzq3LBzxE+Ac8ENIulG4UphnwkIiHs4ClgcoBTdn"
+    "Dbgs8rrS9uO5E/3/qFrbmhr/7s8EOLxSXwNscOflN4aE/+Oi4txZkByH+mrwZv956uDQAn08N4MNuGXMVeEAkLtIhPv1jMhxvaDk"
+    "IPtC2dt8bvkxQChk0pEPPGndX7p86x8YoPM6PjWgfqpJsLXNsvul1Usilt4Qi2UvcDMWtndeKP/ZtRJtyQU86ccYvUAwBcEkGAt2"
+    "TGsGqQWk5mYP41ZK18UPqq9XbcOK6l0iXOQjlYq+lvPZLZVfeXZvXteUAbVuEow1y57tq9bFInKDbWejLx8739907FpOYKQ2InKw"
+    "WLBwDWagxryYmW/NZ19byMkIFBgI9NqaTeqSmj2W40SzqZy4ZdqK5x7N6zwVINMtDYI1tvp9O1avL0v4t6WSCr8/dIN8+sRVgjGF"
+    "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"
+    "AAAASUVORK5CYII="
+)
+
+
+class MenuItem:
+    """托盘右键菜单的一项。text、checked、enabled、visible 可以是函数，每次打开菜单时重新算。
+
+    action 是点击后调用的函数（没有参数）；submenu 是子菜单（MenuItem 的列表，None 表示分隔线）。"""
+
+    def __init__(self, text, action=None, *, checked=None, radio=False, enabled=True, visible=True,
+                 submenu=None):
+        self.text, self.action, self.checked, self.radio = text, action, checked, radio
+        self.enabled, self.visible, self.submenu = enabled, visible, submenu
+
+    @staticmethod
+    def value(v):
+        return v() if callable(v) else v
+
+
+def ico_entry(ico: bytes, size: int) -> bytes:
+    """从 .ico 里挑一张不小于 size 的图（没有就挑最大的），返回那张图的数据（PNG）。"""
+    import struct
+    count = struct.unpack_from("<H", ico, 4)[0]
+    entries = []
+    for i in range(count):
+        w, _h, _c, _r, _p, _b, length, offset = struct.unpack_from("<BBBBHHII", ico, 6 + 16 * i)
+        entries.append((w or 256, ico[offset:offset + length]))
+    entries.sort(key=lambda e: e[0])
+    return next((data for w, data in entries if w >= size), entries[-1][1])
+
+
+class Tray:
+    """右下角托盘里的图标：右键（或左键）弹菜单、鼠标悬停显示提示、notify 弹右下角通知。
+
+    run() 在主线程里跑 Windows 消息循环，直到 stop()；notify / set_title / stop 可以在别的线程里调用。"""
+
+    WM_TRAY = 0x0400 + 20                  # WM_USER + 20：托盘图标的鼠标消息
+    NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
+    NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_INFO = 0x1, 0x2, 0x4, 0x10
+
+    def __init__(self, title: str, menu: list):
+        import ctypes
+        from ctypes import wintypes as w
+        self.ct, self.w = ctypes, w
+        self.title, self.menu = title[:127], menu
+        self.hwnd = None
+        self.hicon = self.big_icon = None
+        self.actions: dict[int, object] = {}
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        s = ctypes.WinDLL("shell32", use_last_error=True)
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.u, self.s, self.k = u, s, k
+        LRESULT = ctypes.c_ssize_t
+        self.WNDPROC = ctypes.WINFUNCTYPE(LRESULT, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
+
+        class WNDCLASSEXW(ctypes.Structure):
+            _fields_ = [("cbSize", w.UINT), ("style", w.UINT), ("lpfnWndProc", self.WNDPROC),
+                        ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int), ("hInstance", w.HINSTANCE),
+                        ("hIcon", w.HICON), ("hCursor", w.HANDLE), ("hbrBackground", w.HANDLE),
+                        ("lpszMenuName", w.LPCWSTR), ("lpszClassName", w.LPCWSTR), ("hIconSm", w.HICON)]
+
+        class NOTIFYICONDATAW(ctypes.Structure):
+            _fields_ = [("cbSize", w.DWORD), ("hWnd", w.HWND), ("uID", w.UINT), ("uFlags", w.UINT),
+                        ("uCallbackMessage", w.UINT), ("hIcon", w.HICON), ("szTip", w.WCHAR * 128),
+                        ("dwState", w.DWORD), ("dwStateMask", w.DWORD), ("szInfo", w.WCHAR * 256),
+                        ("uVersion", w.UINT), ("szInfoTitle", w.WCHAR * 64), ("dwInfoFlags", w.DWORD),
+                        ("guidItem", ctypes.c_byte * 16), ("hBalloonIcon", w.HICON)]
+
+        self.WNDCLASSEXW, self.NOTIFYICONDATAW = WNDCLASSEXW, NOTIFYICONDATAW
+        # 64 位 Windows 上句柄和参数是 8 字节：不写清楚参数类型，ctypes 会按 4 字节传，句柄就被截断
+        sig = {
+            "DefWindowProcW": (LRESULT, [w.HWND, w.UINT, w.WPARAM, w.LPARAM]),
+            "RegisterClassExW": (w.ATOM, [ctypes.POINTER(WNDCLASSEXW)]),
+            "CreateWindowExW": (w.HWND, [w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD, ctypes.c_int, ctypes.c_int,
+                                         ctypes.c_int, ctypes.c_int, w.HWND, w.HMENU, w.HINSTANCE, w.LPVOID]),
+            "DestroyWindow": (w.BOOL, [w.HWND]),
+            "GetMessageW": (w.BOOL, [ctypes.POINTER(w.MSG), w.HWND, w.UINT, w.UINT]),
+            "TranslateMessage": (w.BOOL, [ctypes.POINTER(w.MSG)]),
+            "DispatchMessageW": (LRESULT, [ctypes.POINTER(w.MSG)]),
+            "PostMessageW": (w.BOOL, [w.HWND, w.UINT, w.WPARAM, w.LPARAM]),
+            "PostQuitMessage": (None, [ctypes.c_int]),
+            "RegisterWindowMessageW": (w.UINT, [w.LPCWSTR]),
+            "CreatePopupMenu": (w.HMENU, []),
+            "AppendMenuW": (w.BOOL, [w.HMENU, w.UINT, ctypes.c_size_t, w.LPCWSTR]),
+            "DestroyMenu": (w.BOOL, [w.HMENU]),
+            "TrackPopupMenu": (w.BOOL, [w.HMENU, w.UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int, w.HWND,
+                                        w.LPVOID]),
+            "GetCursorPos": (w.BOOL, [ctypes.POINTER(w.POINT)]),
+            "SetForegroundWindow": (w.BOOL, [w.HWND]),
+            "GetSystemMetrics": (ctypes.c_int, [ctypes.c_int]),
+            "CreateIconFromResourceEx": (w.HICON, [ctypes.c_char_p, w.DWORD, w.BOOL, w.DWORD, ctypes.c_int,
+                                                   ctypes.c_int, w.UINT]),
+            "DestroyIcon": (w.BOOL, [w.HICON]),
+        }
+        for name, (res, args) in sig.items():
+            f = getattr(u, name)
+            f.restype, f.argtypes = res, args
+        s.Shell_NotifyIconW.restype = w.BOOL
+        s.Shell_NotifyIconW.argtypes = [w.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+        k.GetModuleHandleW.restype = w.HMODULE
+        k.GetModuleHandleW.argtypes = [w.LPCWSTR]
+
+    # -------- 图标
+    def _load_icon(self, size: int):
+        data = ico_entry(ICON_ICO, size)
+        return self.u.CreateIconFromResourceEx(data, len(data), True, 0x00030000, size, size, 0)
+
+    def _nid(self, flags: int):
+        nid = self.NOTIFYICONDATAW()
+        nid.cbSize = self.ct.sizeof(nid)
+        nid.hWnd, nid.uID, nid.uFlags = self.hwnd, 1, flags
+        return nid
+
+    def _add_icon(self) -> None:
+        nid = self._nid(self.NIF_MESSAGE | self.NIF_ICON | self.NIF_TIP)
+        nid.uCallbackMessage, nid.hIcon, nid.szTip = self.WM_TRAY, self.hicon, self.title
+        self.s.Shell_NotifyIconW(self.NIM_ADD, nid)
+
+    # -------- 别的线程也能调用
+    def set_title(self, text: str) -> None:
+        """鼠标悬停时的提示（Windows 限 128 字）。"""
+        self.title = text[:127]
+        if self.hwnd:
+            nid = self._nid(self.NIF_TIP)
+            nid.szTip = self.title
+            self.s.Shell_NotifyIconW(self.NIM_MODIFY, nid)
+
+    def notify(self, text: str, title: str = "") -> None:
+        """右下角弹一条通知（Windows 10/11 显示成通知中心里的消息）。"""
+        if not self.hwnd:
+            return
+        nid = self._nid(self.NIF_INFO)
+        nid.szInfo, nid.szInfoTitle = text[:255], (title or APP_NAME)[:63]
+        nid.dwInfoFlags, nid.hBalloonIcon = 0x4 | 0x20, self.big_icon      # NIIF_USER | NIIF_LARGE_ICON：用自己的图标
+        self.s.Shell_NotifyIconW(self.NIM_MODIFY, nid)
+
+    def stop(self) -> None:
+        if self.hwnd:
+            self.u.PostMessageW(self.hwnd, 0x0010, 0, 0)                   # WM_CLOSE
+
+    # -------- 菜单
+    def _build_menu(self, items: list):
+        menu = self.u.CreatePopupMenu()
+        for item in items:
+            if item is None:
+                self.u.AppendMenuW(menu, 0x800, 0, None)                    # MF_SEPARATOR
+                continue
+            if not MenuItem.value(item.visible):
+                continue
+            flags = 0 if MenuItem.value(item.enabled) else 0x1              # MF_GRAYED
+            if MenuItem.value(item.checked):
+                flags |= 0x8                                                # MF_CHECKED
+            if item.radio:
+                flags |= 0x200                                              # MFT_RADIOCHECK：勾显示成圆点
+            text = str(MenuItem.value(item.text)).replace("&", "&&")        # & 在菜单里是快捷键标记
+            if item.submenu is not None:
+                self.u.AppendMenuW(menu, flags | 0x10, self._build_menu(item.submenu), text)   # MF_POPUP
+            else:
+                cmd = 0                                                     # 没有动作的（比如状态行）不编号
+                if item.action:
+                    cmd = len(self.actions) + 1
+                    self.actions[cmd] = item.action
+                self.u.AppendMenuW(menu, flags, cmd, text)
+        return menu
+
+    def _show_menu(self) -> None:
+        self.actions = {}
+        menu = self._build_menu(self.menu)
+        pt = self.w.POINT()
+        self.u.GetCursorPos(pt)
+        # 不先把窗口放到前台的话，点菜单外面菜单不会消失（Windows 的老问题）
+        self.u.SetForegroundWindow(self.hwnd)
+        cmd = self.u.TrackPopupMenu(menu, 0x0100 | 0x0080 | 0x0002 | 0x0020,   # RETURNCMD|NONOTIFY|RIGHTBUTTON|BOTTOMALIGN
+                                    pt.x, pt.y, 0, self.hwnd, None)
+        self.u.PostMessageW(self.hwnd, 0, 0, 0)                             # WM_NULL
+        self.u.DestroyMenu(menu)                                            # 子菜单会一起销毁
+        action = self.actions.get(cmd)
+        if action:
+            try:
+                action()
+            except Exception as e:
+                log(f"托盘菜单出错：{e!r}")
+
+    # -------- 消息循环
+    def _wndproc(self, hwnd, msg, wparam, lparam):
+        if msg == self.WM_TRAY and lparam in (0x0202, 0x0205):             # 左键 / 右键松开
+            self._show_menu()
+            return 0
+        if msg == self.taskbar_created:                                     # 资源管理器重启后图标会消失：重新加
+            self._add_icon()
+            return 0
+        if msg == 0x0010:                                                   # WM_CLOSE
+            self.u.DestroyWindow(hwnd)
+            return 0
+        if msg == 0x0002:                                                   # WM_DESTROY
+            self.s.Shell_NotifyIconW(self.NIM_DELETE, self._nid(0))
+            self.u.PostQuitMessage(0)
+            return 0
+        return self.u.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def run(self, setup=None) -> None:
+        """显示图标，在别的线程里调用 setup(self)，然后一直处理消息直到 stop()。"""
+        import threading
+        try:                                   # 按屏幕缩放用清楚的图标和菜单（不设的话 150% 缩放时是糊的）
+            self.u.SetProcessDpiAwarenessContext(self.ct.c_void_p(-4))      # PER_MONITOR_AWARE_V2
+        except (AttributeError, OSError):
+            pass
+        self.hicon = self._load_icon(self.u.GetSystemMetrics(49) or 16)     # SM_CXSMICON
+        self.big_icon = self._load_icon(max(32, self.u.GetSystemMetrics(11)))   # SM_CXICON
+        self.taskbar_created = self.u.RegisterWindowMessageW("TaskbarCreated")
+        self._proc = self.WNDPROC(self._wndproc)                            # 留着引用，不然会被回收
+        hinst = self.k.GetModuleHandleW(None)
+        wc = self.WNDCLASSEXW()
+        wc.cbSize = self.ct.sizeof(wc)
+        wc.lpfnWndProc, wc.hInstance, wc.lpszClassName = self._proc, hinst, "AramHelperTray"
+        self.u.RegisterClassExW(wc)
+        # 普通的隐藏窗口（不显示）：仅消息窗口收不到 TaskbarCreated 广播
+        self.hwnd = self.u.CreateWindowExW(0, "AramHelperTray", APP_NAME, 0, 0, 0, 0, 0, None, None, hinst, None)
+        if not self.hwnd:
+            raise OSError(self.ct.get_last_error(), "创建托盘窗口失败")
+        self._add_icon()
+        if setup:
+            threading.Thread(target=setup, args=(self,), daemon=True).start()
+        msg = self.w.MSG()
+        while self.u.GetMessageW(msg, None, 0, 0) > 0:
+            self.u.TranslateMessage(msg)
+            self.u.DispatchMessageW(msg)
+        self.hwnd = None
+        for h in (self.hicon, self.big_icon):
+            if h:
+                self.u.DestroyIcon(h)
+
+
 def run_tray(args) -> None:
     import threading
-    import pystray
 
     send, where = make_sender(args)
     if args.after_update:                  # 刚更新完：等旧版退出再接手
@@ -1292,24 +1782,27 @@ def run_tray(args) -> None:
         return
     stop = threading.Event()
     log(f"{APP_NAME} 已在后台启动，结算发到 {where}")
+    try:
+        fix_autostart()
+    except OSError as e:
+        log(f"检查开机自启失败：{e}")
+    tray: Tray
 
-    def on_quit(icon, _item):
+    def in_thread(fn):
+        """菜单里点了以后要弹窗、联网的：放到单独的线程里，别卡住托盘（卡住时菜单和弹窗都点不动）。"""
+        return lambda: threading.Thread(target=fn, daemon=True).start()
+
+    def on_quit():
         log("已退出")
         stop.set()
-        icon.stop()
+        tray.stop()
 
-    def on_autostart(_icon, item):
-        set_autostart(not item.checked)
-
-    def update_label(_item) -> str:
+    def update_label() -> str:
         m = UPDATE["manifest"]
         return f"⬆ 更新到新版本 {m['version']}（点一下）" if m else "检查更新"
 
-    def on_update(_icon, _item):
-        threading.Thread(target=update_dialog, daemon=True).start()   # 弹窗、下载都别卡住托盘
-
     def update_dialog():
-        if not getattr(sys, "frozen", False):
+        if not (FROZEN or PORTABLE):
             message_box("直接用 Python 运行源码时不能自动更新。", error=False)
             return
         try:
@@ -1322,9 +1815,11 @@ def run_tray(args) -> None:
             return
         exe = Path(sys.executable)
         try:
-            icon.notify(f"正在下载新版本 {manifest['version']}…", APP_NAME)
-            tmp = download_update(manifest, exe)
-            swap_exe(tmp, exe)
+            tray.notify(f"正在下载新版本 {manifest['version']}…", APP_NAME)
+            if PORTABLE:
+                update_source(manifest)
+            else:
+                swap_exe(download_update(manifest, exe), exe)
         except Exception as e:
             log(f"更新失败：{e}")
             message_box(f"更新失败：{e}")
@@ -1332,7 +1827,7 @@ def run_tray(args) -> None:
         log(f"已更新到 {manifest['version']}，正在重启")
         restart_new(exe)
         stop.set()
-        icon.stop()
+        tray.stop()
 
     def auto_check():
         """启动 30 秒后检查一次，之后每 6 小时一次；有新版本就弹通知。"""
@@ -1343,9 +1838,8 @@ def run_tray(args) -> None:
                 m = check_update()
                 if m:
                     log(f"发现新版本 {m['version']}")
-                    icon.notify(f"有新版本 {m['version']}：右键托盘图标 →「更新到新版本」。"
+                    tray.notify(f"有新版本 {m['version']}：右键托盘图标 →「更新到新版本」。"
                                 + (f"\n{m['notes']}" if m.get("notes") else ""), APP_NAME)
-                    icon.update_menu()
             except Exception as e:
                 log(f"检查更新失败：{e}")
             if stop.wait(10):              # 两条通知别叠在一起
@@ -1353,9 +1847,6 @@ def run_tray(args) -> None:
             check_news()
             if stop.wait(UPDATE_CHECK_HOURS * 3600):
                 return
-
-    def on_news(_icon, _item):
-        threading.Thread(target=news_dialog, daemon=True).start()
 
     def news_dialog():
         try:
@@ -1377,12 +1868,8 @@ def run_tray(args) -> None:
         if news and news[0]["id"] != load_config().get("news_seen"):
             save_config_value("news_seen", news[0]["id"])
             first = news[0]["items"][0]
-            icon.notify(f"小魄罗更新了：{first[:120]}\n右键托盘图标 →「更新公告」查看全部。", APP_NAME)
+            tray.notify(f"小魄罗更新了：{first[:120]}\n右键托盘图标 →「更新公告」查看全部。", APP_NAME)
             log(f"新的更新公告 {news[0]['id']}")
-
-    def on_bind(_icon, _item):
-        # 托盘菜单的回调里直接弹窗会卡住（点不了「确定」）：放到单独的线程里
-        threading.Thread(target=bind_dialog, daemon=True).start()
 
     def bind_dialog():
         """申请绑定码：弹窗显示，同时复制到剪贴板。"""
@@ -1399,17 +1886,17 @@ def run_tray(args) -> None:
 
     def change_locale(simplified: bool):
         """「英雄联盟语言」里的一项：Riot 关着才改；结果用右下角通知（会自己消失，不用点确定）。"""
-        def apply(_icon, _item):
+        def apply():
             try:
                 if riot_running():
-                    _icon.notify("请先从系统托盘完全退出 Riot 客户端和英雄联盟，再切换语言。", "英雄联盟语言")
+                    tray.notify("请先从系统托盘完全退出 Riot 客户端和英雄联盟，再切换语言。", "英雄联盟语言")
                     return
                 switch_league_language(league_settings_path(), simplified)
             except PermissionError:
-                _icon.notify("Windows 未允许写入 Riot 的语言配置。请检查文件写入权限。", "切换语言失败")
+                tray.notify("Windows 未允许写入 Riot 的语言配置。请检查文件写入权限。", "切换语言失败")
             except (OSError, ValueError, subprocess.CalledProcessError) as error:
                 log(f"切换客户端语言失败：{error}")
-                _icon.notify("请通过托盘菜单打开日志查看具体原因。", "切换语言失败")
+                tray.notify("请通过托盘菜单打开日志查看具体原因。", "切换语言失败")
             else:
                 if simplified:
                     msg = ("已设置为简体中文。重新打开 Riot 客户端，按提示下载语言包。\n"
@@ -1417,59 +1904,47 @@ def run_tray(args) -> None:
                 else:
                     msg = "已恢复英文。重新打开 Riot 客户端即可。"
                 log(f"客户端语言：{'简体中文' if simplified else '英文'}")
-                _icon.notify(msg, "英雄联盟语言")
+                tray.notify(msg, "英雄联盟语言")
         return apply
 
-    def mode_item(key: str, name: str):
+    def mode_item(key: str, name: str) -> MenuItem:
         """「发送哪些对局」里的一项：勾上 / 取消，马上生效并存进 helper_config.json。"""
-        def toggle(_icon, _item):
+        def toggle():
             if key in SEND_MODES:
                 SEND_MODES.discard(key)
             else:
                 SEND_MODES.add(key)
             save_send_modes()
             log(f"发送设置：{'、'.join(MODE_NAMES[m] for m in sorted(SEND_MODES)) or '（全部关闭）'}")
-        return pystray.MenuItem(name, toggle, checked=lambda _i: key in SEND_MODES)
+        return MenuItem(name, toggle, checked=lambda: key in SEND_MODES)
 
-    icon = pystray.Icon(
-        "aram_helper", make_icon_image(), APP_NAME,
-        menu=pystray.Menu(
-            pystray.MenuItem(lambda _i: STATUS["text"], None, enabled=False),
-            pystray.MenuItem(f"版本 {HELPER_VERSION}", None, enabled=False),
-            pystray.Menu.SEPARATOR,
-            pystray.MenuItem(update_label, on_update),
-            pystray.MenuItem("更新公告", on_news),
-            pystray.MenuItem("英雄联盟语言", pystray.Menu(
-                pystray.MenuItem("简体中文", change_locale(True), radio=True,
-                                 checked=lambda _i: league_locale_now() == "zh_CN"),
-                pystray.MenuItem("英文（默认）", change_locale(False), radio=True,
-                                 checked=lambda _i: league_locale_now() not in ("zh_CN", None)))),
-            pystray.MenuItem("绑定 Discord（获取绑定码）", on_bind),
-            pystray.MenuItem("发送哪些对局", pystray.Menu(
-                *(mode_item(k, n) for k, n, _q in SEND_MODE_TABLE))),
-            pystray.MenuItem("打开日志", lambda _i, _m: open_log()),
-            pystray.MenuItem("开机自动启动", on_autostart,
-                             checked=lambda _i: autostart_enabled(),
-                             visible=getattr(sys, "frozen", False)),
-            pystray.MenuItem("退出", on_quit)))
+    tray = Tray(APP_NAME, [
+        MenuItem(lambda: STATUS["text"], enabled=False),
+        MenuItem(f"版本 {HELPER_VERSION}", enabled=False),
+        None,
+        MenuItem(update_label, in_thread(update_dialog)),
+        MenuItem("更新公告", in_thread(news_dialog)),
+        MenuItem("英雄联盟语言", submenu=[
+            MenuItem("简体中文", change_locale(True), radio=True,
+                     checked=lambda: league_locale_now() == "zh_CN"),
+            MenuItem("英文（默认）", change_locale(False), radio=True,
+                     checked=lambda: league_locale_now() not in ("zh_CN", None))]),
+        MenuItem("绑定 Discord（获取绑定码）", in_thread(bind_dialog)),
+        MenuItem("发送哪些对局", submenu=[mode_item(k, n) for k, n, _q in SEND_MODE_TABLE]),
+        MenuItem("打开日志", open_log),
+        MenuItem("开机自动启动", lambda: set_autostart(not autostart_enabled()),
+                 checked=autostart_enabled, visible=FROZEN or PORTABLE),
+        MenuItem("退出", on_quit)])
 
-    def update_title(text: str) -> None:
-        icon.title = f"{APP_NAME}\n{text}"[:127]          # 鼠标悬停时的提示（Windows 限 128 字）
-        try:
-            icon.update_menu()
-        except Exception:
-            pass
+    _status_listeners.append(lambda text: tray.set_title(f"{APP_NAME}\n{text}"))
 
-    _status_listeners.append(update_title)
-
-    def setup(ic):
-        ic.visible = True
-        ic.notify("在后台运行中。打完内战或大乱斗约 1 分钟后自动发到 Discord。\n右键托盘图标可以退出。",
-                  APP_NAME)
+    def setup(t: Tray):
+        t.notify("在后台运行中。打完内战或大乱斗约 1 分钟后自动发到 Discord。\n右键托盘图标可以退出。",
+                 APP_NAME)
         threading.Thread(target=worker, args=(send, args.backfill, stop), daemon=True).start()
         threading.Thread(target=auto_check, daemon=True).start()
 
-    icon.run(setup)
+    tray.run(setup)
 
 
 # ---------------------------------------------------------------- 命令行模式
@@ -1501,12 +1976,9 @@ def main() -> None:
         except Exception as e:
             log(f"检查更新失败：{e}")
         return
-    use_tray = not args.console and not args.dry_run and not args.bind
-    if use_tray:
-        try:
-            import pystray  # noqa: F401  打包的 exe 里有；直接用 Python 跑时可能没装
-        except ImportError:
-            use_tray = False
+    # 托盘：便携版、打包的 exe、用 pythonw 跑（没有命令行窗口）时；用 python 直接跑源码时在命令行窗口里运行
+    use_tray = (sys.platform == "win32" and (FROZEN or PORTABLE or sys.stdout is None)
+                and not args.console and not args.dry_run and not args.bind)
     (run_tray if use_tray else run_console)(args)
 
 

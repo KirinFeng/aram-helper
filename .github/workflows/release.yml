@@ -1,5 +1,9 @@
-# 推送 v* 标签（例如 v2026.11.30.1）时：打包 exe →（配好 SignPath 以后）签名 → 发 GitHub Release。
-# 群友的对战助手从 Release 的 latest.json 检查更新。
+# 推送 v* 标签（例如 v2026.11.30.1）时：打包 → 发 GitHub Release。
+#   aram-helper-portable.zip  便携版（发给新群友的）：Python 官方便携版 + 助手源码，里面全是官方签过名的文件，
+#                             开着「智能应用控制」的电脑也能运行（见 portable.py）
+#   custom_game_helper.py     便携版自动更新时下载的源码
+#   aram-helper.exe           旧版（PyInstaller，没签名），给还在用 exe 的群友自动更新
+#   latest.json               版本说明：url/sha256 是 exe 的，py_url/py_sha256 是源码的
 # 发布说明写在标签的注释里：git tag -a v2026.11.30.1 -m "这次改了什么"（一行一条）
 name: release
 
@@ -13,8 +17,6 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
-    env:
-      HAS_SIGNPATH: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -24,32 +26,21 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: 检查版本号和标签一致
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $ver = $env:TAG.TrimStart("v")
+          if (-not (Select-String -Path custom_game_helper.py -Pattern "^HELPER_VERSION = `"$ver`"" -Quiet)) {
+            throw "custom_game_helper.py 里的 HELPER_VERSION 不是 $ver"
+          }
+
       - name: 打包
         run: |
           python -m pip install -r requirements-build.txt
+          python portable.py
           python build.py
-
-      - name: 上传待签名的 exe
-        id: upload
-        uses: actions/upload-artifact@v4
-        with:
-          name: aram-helper-unsigned
-          path: dist/aram-helper.exe
-          if-no-files-found: error
-
-      # SignPath 的开源项目免费签名：仓库设置里配好 SIGNPATH_API_TOKEN 和 SIGNPATH_ORGANIZATION_ID 才会签；
-      # 没配的时候跳过这一步，发出去的是没签名的 exe（和以前一样）
-      - name: 签名（SignPath）
-        if: env.HAS_SIGNPATH == 'true'
-        uses: signpath/github-action-submit-signing-request@v1
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: aram-helper
-          signing-policy-slug: release-signing
-          github-artifact-id: ${{ steps.upload.outputs.artifact-id }}
-          wait-for-completion: true
-          output-artifact-directory: signed
 
       - name: 写版本说明，发 Release
         shell: pwsh
@@ -57,17 +48,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          $exe = if (Test-Path signed/aram-helper.exe) { "signed/aram-helper.exe" } else { "dist/aram-helper.exe" }
           $ver = $env:TAG.TrimStart("v")
+          $base = "https://github.com/${{ github.repository }}/releases/download/$($env:TAG)"
           $notes = (git tag -l --format='%(contents)' $env:TAG | Out-String).Trim()
           if (-not $notes) { $notes = "对战助手 $ver" }
-          $sha = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
-          $manifest = [ordered]@{
-            version = $ver; sha256 = $sha; notes = $notes
-            url = "https://github.com/${{ github.repository }}/releases/download/$($env:TAG)/aram-helper.exe"
-          }
           New-Item -ItemType Directory -Force out | Out-Null
-          Copy-Item $exe out/aram-helper.exe
+          Copy-Item dist/aram-helper.exe, dist/aram-helper-portable.zip, custom_game_helper.py out/
+          $manifest = [ordered]@{
+            version = $ver; notes = $notes
+            url = "$base/aram-helper.exe"; sha256 = (Get-FileHash out/aram-helper.exe -Algorithm SHA256).Hash.ToLower()
+            py_url = "$base/custom_game_helper.py"
+            py_sha256 = (Get-FileHash out/custom_game_helper.py -Algorithm SHA256).Hash.ToLower()
+            portable_url = "$base/aram-helper-portable.zip"
+          }
           $manifest | ConvertTo-Json | Set-Content -Encoding utf8NoBOM out/latest.json
           Get-Content out/latest.json
-          gh release create $env:TAG out/aram-helper.exe out/latest.json --title "对战助手 $ver" --notes $notes
+          gh release create $env:TAG out/aram-helper-portable.zip out/custom_game_helper.py out/aram-helper.exe out/latest.json --title "对战助手 $ver" --notes $notes
