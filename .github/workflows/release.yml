@@ -52,6 +52,8 @@ jobs:
         run: |
           $ver = $env:TAG.TrimStart("v")
           $base = "https://github.com/${{ github.repository }}/releases/download/$($env:TAG)"
+          # actions/checkout 把带注释的标签拉成了不带注释的（读出来是提交说明）：重新拉一次标签
+          git fetch --force origin "refs/tags/$($env:TAG):refs/tags/$($env:TAG)"
           $notes = (git tag -l --format='%(contents)' $env:TAG | Out-String).Trim()
           if (-not $notes) { $notes = "对战助手 $ver" }
           New-Item -ItemType Directory -Force out | Out-Null
