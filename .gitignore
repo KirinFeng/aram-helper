@@ -1,0 +1,9 @@
+dist/
+build/
+__pycache__/
+*.spec
+# 发送用的设置（webhook 链接）只发给群友，永远不要提交
+helper_config.json
+sent_games.json
+*.log
+.env

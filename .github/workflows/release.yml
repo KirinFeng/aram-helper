@@ -1,0 +1,73 @@
+# 推送 v* 标签（例如 v2026.11.30.1）时：打包 exe →（配好 SignPath 以后）签名 → 发 GitHub Release。
+# 群友的对战助手从 Release 的 latest.json 检查更新。
+# 发布说明写在标签的注释里：git tag -a v2026.11.30.1 -m "这次改了什么"（一行一条）
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write          # 建 Release 要用
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      HAS_SIGNPATH: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # 要读标签注释
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 打包
+        run: |
+          python -m pip install -r requirements-build.txt
+          python build.py
+
+      - name: 上传待签名的 exe
+        id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: aram-helper-unsigned
+          path: dist/aram-helper.exe
+          if-no-files-found: error
+
+      # SignPath 的开源项目免费签名：仓库设置里配好 SIGNPATH_API_TOKEN 和 SIGNPATH_ORGANIZATION_ID 才会签；
+      # 没配的时候跳过这一步，发出去的是没签名的 exe（和以前一样）
+      - name: 签名（SignPath）
+        if: env.HAS_SIGNPATH == 'true'
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: aram-helper
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+
+      - name: 写版本说明，发 Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $exe = if (Test-Path signed/aram-helper.exe) { "signed/aram-helper.exe" } else { "dist/aram-helper.exe" }
+          $ver = $env:TAG.TrimStart("v")
+          $notes = (git tag -l --format='%(contents)' $env:TAG | Out-String).Trim()
+          if (-not $notes) { $notes = "对战助手 $ver" }
+          $sha = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          $manifest = [ordered]@{
+            version = $ver; sha256 = $sha; notes = $notes
+            url = "https://github.com/${{ github.repository }}/releases/download/$($env:TAG)/aram-helper.exe"
+          }
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item $exe out/aram-helper.exe
+          $manifest | ConvertTo-Json | Set-Content -Encoding utf8NoBOM out/latest.json
+          Get-Content out/latest.json
+          gh release create $env:TAG out/aram-helper.exe out/latest.json --title "对战助手 $ver" --notes $notes
