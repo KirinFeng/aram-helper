@@ -64,7 +64,7 @@ COMMON_DIRS = [r"C:\Riot Games\League of Legends", r"D:\Riot Games\League of Leg
 
 APP_NAME = "对战助手（ARAM群专用）"
 # 版本号：每次发新版（scripts/publish_helper.py）前加一，格式 年.月.日.第几版
-HELPER_VERSION = "2026.11.30.1"
+HELPER_VERSION = "2026.11.30.2"
 # 去哪里看有没有新版本（helper_config.json 里的 update_url 可以换掉它）
 DEFAULT_UPDATE_URL = "https://github.com/KirinFeng/aram-helper/releases/latest/download/latest.json"
 LOG_FILE = HERE / "对战助手.log"
@@ -748,6 +748,10 @@ def parse_args(argv=None):
     ap.add_argument("--bind", action="store_true", help="申请一个 Discord 绑定码，打印出来就退出")
     ap.add_argument("--after-update", type=int, metavar="PID", help=argparse.SUPPRESS)
     ap.add_argument("--check-update", action="store_true", help="检查一次更新，结果写进日志就退出（测试用）")
+    ap.add_argument("--overlay-demo", type=int, nargs="?", const=20, metavar="秒",
+                    help="用假的选人数据显示胜率 overlay 几秒钟（看效果用）")
+    ap.add_argument("--overlay-only", action="store_true",
+                    help="只显示英雄胜率 overlay、不发送对局（和正在运行的助手一起开，测试用）")
     return ap.parse_args(argv)
 
 
@@ -844,6 +848,7 @@ def worker(send, backfill: bool, stop) -> None:
             continue
         last_full = time.monotonic()
         client = find_client()
+        CLIENT["conn"] = client
         if not client:
             if not waiting:
                 log("等待 LOL 客户端启动…")
@@ -1769,6 +1774,636 @@ class Tray:
                 self.u.DestroyIcon(h)
 
 
+# ---------------------------------------------------------------- 英雄胜率 overlay（选人阶段 + 游戏里）
+# 数据来自 aramkit.cn（海克斯大乱斗的全服统计，每天更新）。读的是它网页本身就会下载的公开数据文件：
+#   网页配置里的数据版本 → champion-rankings.json（所有英雄的胜率）
+#                        → champion-details/<英雄ID>.json（某个英雄的海克斯、组合、出装、召唤师技能、加点）
+#   名字（英雄、海克斯、装备、召唤师技能）在 resources/<资源版本>/zh-CN/resources/*.json
+# 它的条款要求注明数据来源：overlay 上不显示，写在托盘菜单和使用说明里（2026-11-30 用户要求）。
+# 别批量下载：数据版本 6 小时看一次（每天只变一次），英雄详情只在要显示那个英雄时下载一次，都存在本机。
+STATS_SITES = (("https://aramkit.com", "https://data.aramkit.com"),
+               ("https://aramkit.cn", "https://data.aramkit.cn"))
+STATS_DIR = HERE / "stats_cache"
+STATS_CHECK_HOURS = 6
+STATS_MIN_GAMES = 2000          # 某个英雄拿某个海克斯（或某个组合）少于这么多局就不列：样本太少，胜率不可靠
+STATS_RESOURCES = ("champions", "augments", "items", "summoner-spells")
+# 数据卡的快捷键：按顺序试，用第一个没被别的程序占用的（Ctrl+Shift+A 常被占；Ctrl+Alt+A 是 QQ 截图）
+HOTKEYS = (("Ctrl+Shift+X", 0x2 | 0x4, ord("X")), ("Ctrl+Shift+Z", 0x2 | 0x4, ord("Z")),
+           ("Ctrl+Alt+X", 0x2 | 0x1, ord("X")))
+HOTKEY = {"name": HOTKEYS[0][0]}
+CLIENT: dict = {"conn": None}   # worker 找到的客户端（端口, 密码），overlay 也用
+
+
+def parse_stats_version(html: str) -> dict | None:
+    """aramkit 网页配置里的最新数据版本：{"version", "data", "resource", "date"}。"""
+    m = re.search(r'aramKitDataVersions:\{latest:"[^"]*",versions:\[\{version:"([^"]+)",'
+                  r'dataPath:"([^"]+)",resourcePath:"([^"]+)"[^}]*?dataDate:"([^"]+)"', html)
+    if not m:
+        return None
+    return dict(zip(("version", "data", "resource", "date"), m.groups()))
+
+
+def stats_get(url: str) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (aram-helper)"})
+    with urllib.request.urlopen(req, timeout=20, context=https_context()) as r:
+        return r.read()
+
+
+def _best(rows: list) -> dict:
+    """按网站自己的排名取第一个（rank 最小的）。"""
+    return min(rows, key=lambda r: r.get("rank", 999)) if rows else {}
+
+
+def trim_detail(d: dict) -> dict:
+    """英雄详情（几百 KB）只留 overlay 要用的。"""
+    champ = d.get("champion") or {}
+    wr = (champ.get("stats") or {}).get("winRate") or 0
+    augs = [{"id": a["id"], "wr": a["winRate"], "games": a.get("sampleCount", 0), "delta": a["winRate"] - wr}
+            for a in (d.get("augments") or {}).get("all") or [] if a.get("winRate") is not None]
+    combos = [{"ids": c["augmentIds"], "wr": c["winRate"], "games": c.get("sampleCount", 0)}
+              for c in sorted(d.get("augmentCombinations") or [], key=lambda c: c.get("rank", 999))]
+    builds = d.get("builds") or {}
+    group = builds.get("filtered") or next((v for v in builds.values() if isinstance(v, dict)), {})
+    profile = _best(_best(group.get("archetypes") or []).get("profiles") or [])
+    spells = _best(d.get("summoners") or [])
+    return {"wr": wr, "tier": champ.get("tier"), "rank": champ.get("rank"),
+            "augments": augs, "combos": combos,
+            "build": {"items": [i["id"] for i in profile.get("itemSet") or []], "wr": profile.get("winRate"),
+                      "delta": (profile["winRate"] - wr) if profile.get("winRate") else None},
+            "spells": [s["id"] for s in spells.get("spells") or []],
+            "skills": _best(d.get("skills") or []).get("order")}
+
+
+class Stats:
+    """aramkit 的数据：下载、存在本机（stats_cache 文件夹）、按英雄 ID 查。fetch 可以换成假的（测试用）。"""
+
+    def __init__(self, folder: Path = STATS_DIR, fetch=None):
+        import threading
+        self.dir, self.fetch = Path(folder), fetch or stats_get
+        self.meta: dict = {}                       # 数据版本 + 用的是哪个网站
+        self.rank: dict[int, dict] = {}            # 英雄 ID → 全服胜率那一行
+        self.names: dict[str, dict] = {}           # champions / augments / items / summoner-spells → {ID: 名字}
+        self.details: dict[int, dict | None] = {}
+        self.next_check = 0.0
+        self.lock = threading.RLock()
+
+    def _read(self, name: str):
+        try:
+            return json.loads((self.dir / name).read_text("utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    def _write(self, name: str, data) -> None:
+        self.dir.mkdir(parents=True, exist_ok=True)
+        (self.dir / name).write_text(json.dumps(data, ensure_ascii=False), "utf-8")
+
+    def _load(self) -> None:
+        self.meta = self._read("meta.json") or {}
+        self.rank = {int(r["id"]): r for r in (self._read("rankings.json") or [])}
+        self.names = {k: self._read(f"names-{k}.json") or {} for k in STATS_RESOURCES}
+
+    def ready(self) -> bool:
+        return bool(self.rank)
+
+    def refresh(self, force: bool = False) -> None:
+        """看一下数据版本，变了就重新下载英雄胜率和名字。失败的话 10 分钟后再试，先用本机存的旧数据。"""
+        with self.lock:
+            if not self.meta:
+                self._load()
+            if not force and time.time() < self.next_check:
+                return
+            self.next_check = time.time() + 600
+            try:
+                for site, data_host in STATS_SITES:
+                    try:
+                        ver = parse_stats_version(self.fetch(site + "/zh-CN").decode("utf-8", "replace"))
+                    except (OSError, urllib.error.URLError):
+                        ver = None
+                    if ver:
+                        break
+                if not ver:
+                    raise RuntimeError("网页里找不到数据版本（改版了？）")
+                if ver["data"] != self.meta.get("data") or not self.rank:
+                    rows = json.loads(self.fetch(f"{data_host}/{ver['data']}/stats/all/champion-rankings.json"))
+                    self._write("rankings.json", [{k: r.get(k) for k in ("id", "rank", "tier", "winRate", "sampleCount")}
+                                                  for r in rows.get("rows") or []])
+                    for old in self.dir.glob("champ-*.json"):        # 旧版本的英雄详情作废
+                        old.unlink(missing_ok=True)
+                    self.details.clear()
+                if ver["resource"] != self.meta.get("resource") or not all(self.names.values()):
+                    for kind in STATS_RESOURCES:
+                        res = json.loads(self.fetch(f"{data_host}/{ver['resource']}/zh-CN/resources/{kind}.json"))
+                        if kind == "champions":                       # title 是「亚索」，name 是「疾风剑豪」：都留着
+                            names = {k: f"{v.get('title') or ''}·{v.get('name') or ''}".strip("·")
+                                     for k, v in res.items() if isinstance(v, dict)}
+                        else:
+                            names = {k: v.get("name") for k, v in res.items() if isinstance(v, dict)}
+                        self._write(f"names-{kind}.json", names)
+                self._write("meta.json", dict(ver, host=data_host))
+                self._load()
+                self.next_check = time.time() + STATS_CHECK_HOURS * 3600
+            except Exception as e:
+                log(f"读取英雄胜率数据失败：{e}")
+
+    def winrate(self, champ_id: int) -> float | None:
+        row = self.rank.get(int(champ_id))
+        return row.get("winRate") if row else None
+
+    def name(self, kind: str, i) -> str:
+        return self.names.get(kind, {}).get(str(i)) or f"#{i}"
+
+    def champ_name(self, champ_id: int, full: bool = False) -> str:
+        n = self.name("champions", champ_id)
+        return n if full else n.split("·")[0]
+
+    def detail(self, champ_id: int) -> dict | None:
+        """某个英雄的海克斯、组合、出装：本机有就用本机的，没有才下载（一个英雄一个文件）。"""
+        champ_id = int(champ_id)
+        with self.lock:
+            if champ_id in self.details:
+                return self.details[champ_id]
+            d = self._read(f"champ-{champ_id}.json")
+            if d is None and self.meta.get("data"):
+                try:
+                    raw = json.loads(self.fetch(f"{self.meta['host']}/{self.meta['data']}"
+                                                f"/stats/all/champion-details/{champ_id}.json"))
+                    d = trim_detail(raw)
+                    self._write(f"champ-{champ_id}.json", d)
+                except Exception as e:
+                    log(f"下载英雄 {champ_id} 的详细数据失败：{e}")
+                    return None                                     # 不记住失败：下次再试
+            self.details[champ_id] = d
+            return d
+
+
+def pct(x: float | None) -> str:
+    return "—" if x is None else f"{x * 100:.1f}%"
+
+
+def wr_color(x: float | None) -> str:
+    if x is None:
+        return "dim"
+    return "good" if x >= 0.53 else "bad" if x <= 0.47 else "text"
+
+
+# 客户端选人界面的位置（按 1280×720 量的，窗口别的大小按比例缩放）。
+# roll 池（上方「AVAILABLE CHAMPIONS」那一排 10 个格子，y 11~59）：第一个格子中心 x、格子间距、数字的上沿 y。
+# 数字压在格子底部：格子下面到倒计时数字只有 9 像素，放在格子下面会挡住倒计时（2026-11-30 真实选人截图核对过）
+BENCH_X0, BENCH_DX, BENCH_TOP = 377, 58.5, 44
+# 左边队伍：5 个人上下排开，以 y=295 为中心、间距 80（真实 5 人截图核对过）；数字写在 Riot ID 下面
+TEAM_CY, TEAM_DY, TEAM_X, TEAM_BELOW = 295, 80, 127, 19
+
+
+def select_labels(session: dict, stats: Stats) -> list[dict]:
+    """选人阶段每个头像下面写的胜率：[{"x", "y", "text", "color", "align"}]，坐标按 1280×720。"""
+    labels = []
+    bench = [b.get("championId") for b in session.get("benchChampions") or [] if b.get("championId")]
+    rates = {c: stats.winrate(c) for c in bench}
+    best = max((c for c in bench if rates[c] is not None), key=lambda c: rates[c], default=None)
+    for i, champ in enumerate(bench[:10]):
+        labels.append({"x": BENCH_X0 + i * BENCH_DX, "y": BENCH_TOP, "text": pct(rates[champ]),
+                       "color": "gold" if champ == best and len(bench) > 1 else wr_color(rates[champ]),
+                       "align": "center"})
+    team = session.get("myTeam") or []
+    me = session.get("localPlayerCellId")
+    for i, p in enumerate(team):
+        champ = p.get("championId") or 0
+        if not champ:
+            continue
+        wr = stats.winrate(champ)
+        y = TEAM_CY + (i - (len(team) - 1) / 2) * TEAM_DY + TEAM_BELOW
+        labels.append({"x": TEAM_X, "y": y, "text": f"胜率 {pct(wr)}",
+                       "color": "gold" if p.get("cellId") == me else wr_color(wr), "align": "left"})
+    return labels
+
+
+def my_champion(session: dict) -> int:
+    me = session.get("localPlayerCellId")
+    return next((p.get("championId") or 0 for p in session.get("myTeam") or [] if p.get("cellId") == me), 0)
+
+
+def champion_card(stats: Stats, champ_id: int) -> list[list[tuple]]:
+    """数据卡的每一行：[(文字, 颜色, 可选的列位置), …]。没有数据的项不写。"""
+    wr = stats.winrate(champ_id)
+    row = stats.rank.get(int(champ_id)) or {}
+    rows = [[(stats.champ_name(champ_id, full=True), "title"),
+             (f"   {row.get('tier') or ''} #{row.get('rank') or '-'}", "gold"),
+             (f"   胜率 {pct(wr)}", wr_color(wr))]]
+    d = stats.detail(champ_id)
+    if not d:
+        rows.append([("详细数据下载失败，稍后再试", "dim")])
+        return rows
+    b = d["build"]
+    if b["items"]:
+        delta = f" ({b['delta'] * 100:+.1f})" if b.get("delta") is not None else ""
+        rows.append([("出装  ", "dim"), (" › ".join(stats.name("items", i) for i in b["items"]), "text"),
+                     (f"  {pct(b['wr'])}{delta}", wr_color(b["wr"]))])
+    line = []
+    if d["spells"]:
+        line += [("技能  ", "dim"), (" + ".join(stats.name("summoner-spells", i) for i in d["spells"]), "text")]
+    if d["skills"]:
+        line += [("     加点  ", "dim"), (d["skills"].replace(">", " > "), "text")]
+    if line:
+        rows.append(line)
+    augs = sorted((a for a in d["augments"] if a["games"] >= STATS_MIN_GAMES), key=lambda a: -a["wr"])[:8]
+    if augs:
+        rows.append([("海克斯", "dim")])
+        for a in augs:
+            rows.append([("  " + stats.name("augments", a["id"]), "text"), (pct(a["wr"]), wr_color(a["wr"]), 230),
+                         (f"{a['delta'] * 100:+.1f}", "good" if a["delta"] > 0 else "bad", 290)])
+    combos = [c for c in d["combos"] if c["games"] >= STATS_MIN_GAMES][:3]
+    if combos:
+        rows.append([("组合", "dim")])
+        for c in combos:
+            rows.append([("  " + " + ".join(stats.name("augments", i) for i in c["ids"]), "text"),
+                         (pct(c["wr"]), wr_color(c["wr"]), 290)])
+    meta = stats.meta
+    rows.append([(f"{meta.get('version', '')} · {str(meta.get('date', ''))[5:]} · {HOTKEY['name']} 收起", "dim")])
+    return rows
+
+
+class Overlay:
+    """叠在客户端 / 游戏上面的透明窗口：鼠标能点穿、不抢焦点、不注入游戏（只是一个置顶的普通窗口）。
+
+    两个窗口：labels（头像下面的胜率，盖住整个客户端窗口）和 card（快捷键呼出的英雄数据卡）。
+    别的线程只调用 update()；窗口自己的线程每 150ms 看一次客户端 / 游戏窗口在哪、是不是在最前面。"""
+
+    KEY = 0xFF00FF                          # 透明色（洋红）：画成这个颜色的地方是透明的
+    COLORS = {"text": 0xF3EDE8, "dim": 0xA8978A, "good": 0x8EE07A, "bad": 0x8A8AE0, "gold": 0x6EC8F0,
+              "title": 0xFFFFFF, "bg": 0x1E1610, "border": 0x6E5A3C}   # COLORREF 是 0xBBGGRR
+
+    def __init__(self, demo: bool = False):
+        import threading
+        self.demo = demo
+        self.mode = None                    # "select"（选人阶段）/ "game"（游戏里）/ None（都不显示）
+        self.labels: list[dict] = []
+        self.card: list | None = None
+        self.card_on = False
+        self.lock = threading.Lock()
+        self.dirty = True
+        self.hwnd_labels = self.hwnd_card = None
+        self.card_s = 1.0                   # 数据卡的缩放比例（_tick 按客户端 / 游戏窗口的高度算）
+        self._last = {}
+        self._hotkey = False
+
+    def update(self, mode=None, labels=None, card=None) -> None:
+        with self.lock:
+            if (mode, labels, card) != (self.mode, self.labels, self.card):
+                self.mode, self.labels, self.card = mode, labels or [], card
+                self.dirty = True
+
+    def toggle_card(self) -> None:
+        with self.lock:
+            self.card_on = not self.card_on
+            self.dirty = True
+
+    def start(self) -> None:
+        import threading
+        threading.Thread(target=self.run, daemon=True).start()
+
+    # -------- Windows 接口
+    def _api(self):
+        import ctypes
+        from ctypes import wintypes as w
+        self.ct, self.w = ctypes, w
+        u, g = ctypes.WinDLL("user32", use_last_error=True), ctypes.WinDLL("gdi32")
+        k = ctypes.WinDLL("kernel32")
+        self.u, self.g = u, g
+        LRESULT = ctypes.c_ssize_t
+        self.WNDPROC = ctypes.WINFUNCTYPE(LRESULT, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
+
+        class WNDCLASSEXW(ctypes.Structure):
+            _fields_ = [("cbSize", w.UINT), ("style", w.UINT), ("lpfnWndProc", self.WNDPROC),
+                        ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int), ("hInstance", w.HINSTANCE),
+                        ("hIcon", w.HICON), ("hCursor", w.HANDLE), ("hbrBackground", w.HANDLE),
+                        ("lpszMenuName", w.LPCWSTR), ("lpszClassName", w.LPCWSTR), ("hIconSm", w.HICON)]
+
+        class PAINTSTRUCT(ctypes.Structure):
+            _fields_ = [("hdc", w.HDC), ("fErase", w.BOOL), ("rcPaint", w.RECT), ("fRestore", w.BOOL),
+                        ("fIncUpdate", w.BOOL), ("rgbReserved", ctypes.c_byte * 32)]
+
+        self.WNDCLASSEXW, self.PAINTSTRUCT = WNDCLASSEXW, PAINTSTRUCT
+        H = w.HANDLE
+        sig_u = {
+            "DefWindowProcW": (LRESULT, [w.HWND, w.UINT, w.WPARAM, w.LPARAM]),
+            "RegisterClassExW": (w.ATOM, [ctypes.POINTER(WNDCLASSEXW)]),
+            "CreateWindowExW": (w.HWND, [w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD, ctypes.c_int, ctypes.c_int,
+                                         ctypes.c_int, ctypes.c_int, w.HWND, w.HMENU, w.HINSTANCE, w.LPVOID]),
+            "SetLayeredWindowAttributes": (w.BOOL, [w.HWND, w.DWORD, ctypes.c_ubyte, w.DWORD]),
+            "SetWindowPos": (w.BOOL, [w.HWND, w.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, w.UINT]),
+            "ShowWindow": (w.BOOL, [w.HWND, ctypes.c_int]),
+            "InvalidateRect": (w.BOOL, [w.HWND, w.LPVOID, w.BOOL]),
+            "BeginPaint": (w.HDC, [w.HWND, ctypes.POINTER(PAINTSTRUCT)]),
+            "EndPaint": (w.BOOL, [w.HWND, ctypes.POINTER(PAINTSTRUCT)]),
+            "GetClientRect": (w.BOOL, [w.HWND, ctypes.POINTER(w.RECT)]),
+            "GetWindowRect": (w.BOOL, [w.HWND, ctypes.POINTER(w.RECT)]),
+            "FindWindowW": (w.HWND, [w.LPCWSTR, w.LPCWSTR]),
+            "GetForegroundWindow": (w.HWND, []),
+            "GetAncestor": (w.HWND, [w.HWND, w.UINT]),
+            "IsIconic": (w.BOOL, [w.HWND]),
+            "IsWindowVisible": (w.BOOL, [w.HWND]),
+            "RegisterHotKey": (w.BOOL, [w.HWND, ctypes.c_int, w.UINT, w.UINT]),
+            "UnregisterHotKey": (w.BOOL, [w.HWND, ctypes.c_int]),
+            "SetTimer": (ctypes.c_size_t, [w.HWND, ctypes.c_size_t, w.UINT, w.LPVOID]),
+            "GetMessageW": (w.BOOL, [ctypes.POINTER(w.MSG), w.HWND, w.UINT, w.UINT]),
+            "TranslateMessage": (w.BOOL, [ctypes.POINTER(w.MSG)]),
+            "DispatchMessageW": (LRESULT, [ctypes.POINTER(w.MSG)]),
+            "FillRect": (ctypes.c_int, [w.HDC, ctypes.POINTER(w.RECT), H]),
+        }
+        sig_g = {
+            "CreateCompatibleDC": (w.HDC, [w.HDC]),
+            "CreateCompatibleBitmap": (H, [w.HDC, ctypes.c_int, ctypes.c_int]),
+            "SelectObject": (H, [w.HDC, H]),
+            "DeleteObject": (w.BOOL, [H]),
+            "DeleteDC": (w.BOOL, [w.HDC]),
+            "BitBlt": (w.BOOL, [w.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, w.HDC,
+                                ctypes.c_int, ctypes.c_int, w.DWORD]),
+            "CreateSolidBrush": (H, [w.DWORD]),
+            "CreatePen": (H, [ctypes.c_int, ctypes.c_int, w.DWORD]),
+            "RoundRect": (w.BOOL, [w.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_int]),
+            "SetBkMode": (ctypes.c_int, [w.HDC, ctypes.c_int]),
+            "SetTextColor": (w.DWORD, [w.HDC, w.DWORD]),
+            "CreateFontW": (H, [ctypes.c_int] * 5 + [w.DWORD] * 8 + [w.LPCWSTR]),
+            "TextOutW": (w.BOOL, [w.HDC, ctypes.c_int, ctypes.c_int, w.LPCWSTR, ctypes.c_int]),
+            "GetTextExtentPoint32W": (w.BOOL, [w.HDC, w.LPCWSTR, ctypes.c_int, ctypes.POINTER(w.SIZE)]),
+        }
+        for lib, sig in ((u, sig_u), (g, sig_g)):
+            for name, (res, args) in sig.items():
+                f = getattr(lib, name)
+                f.restype, f.argtypes = res, args
+        k.GetModuleHandleW.restype, k.GetModuleHandleW.argtypes = w.HMODULE, [w.LPCWSTR]
+        self.hinst = k.GetModuleHandleW(None)
+
+    def _window(self, name: str):
+        ex = 0x80000 | 0x20 | 0x8 | 0x80 | 0x8000000     # LAYERED | TRANSPARENT（点穿）| TOPMOST | TOOLWINDOW | NOACTIVATE
+        hwnd = self.u.CreateWindowExW(ex, "AramHelperOverlay", name, 0x80000000, 0, 0, 1, 1,   # WS_POPUP
+                                      None, None, self.hinst, None)
+        self.u.SetLayeredWindowAttributes(hwnd, self.KEY, 240, 0x1 | 0x2)             # LWA_COLORKEY | LWA_ALPHA
+        return hwnd
+
+    def run(self) -> None:
+        try:
+            self._api()
+            try:
+                self.u.SetProcessDpiAwarenessContext(self.ct.c_void_p(-4))   # 坐标用真实像素
+            except (AttributeError, OSError):
+                pass
+            self._proc = self.WNDPROC(self._wndproc)
+            wc = self.WNDCLASSEXW()
+            wc.cbSize = self.ct.sizeof(wc)
+            wc.lpfnWndProc, wc.hInstance, wc.lpszClassName = self._proc, self.hinst, "AramHelperOverlay"
+            self.u.RegisterClassExW(wc)
+            self.hwnd_labels = self._window("ARAM overlay")
+            self.hwnd_card = self._window("ARAM card")
+            self.u.SetTimer(self.hwnd_labels, 1, 150, None)
+            msg = self.w.MSG()
+            while self.u.GetMessageW(msg, None, 0, 0) > 0:
+                self.u.TranslateMessage(msg)
+                self.u.DispatchMessageW(msg)
+        except Exception as e:
+            log(f"overlay 出错：{e!r}")
+
+    def _wndproc(self, hwnd, msg, wparam, lparam):
+        try:
+            if msg == 0x0113:                                               # WM_TIMER
+                self._tick()
+                return 0
+            if msg == 0x0312:                                               # WM_HOTKEY
+                self.toggle_card()
+                self._tick()
+                return 0
+            if msg == 0x000F:                                               # WM_PAINT
+                self._paint(hwnd)
+                return 0
+            if msg == 0x0014:                                               # WM_ERASEBKGND：自己画
+                return 1
+        except Exception as e:
+            log(f"overlay 出错：{e!r}")
+        return self.u.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    # -------- 位置和显示
+    def _rect(self, cls: str, title: str):
+        """某个窗口（LOL 客户端 / 游戏）在最前面时返回它的 (左, 上, 宽, 高)，否则 None。
+        要连标题一起找：Riot Client（启动器）的窗口类名也是 RCLIENT。"""
+        hwnd = self.u.FindWindowW(cls, title)
+        if not hwnd or self.u.IsIconic(hwnd) or not self.u.IsWindowVisible(hwnd):
+            return None
+        fg = self.u.GetForegroundWindow()
+        if not self.demo and self.u.GetAncestor(fg, 2) != hwnd:            # GA_ROOT：别的程序在前面就藏起来
+            return None
+        r = self.w.RECT()
+        self.u.GetWindowRect(hwnd, r)
+        return (r.left, r.top, r.right - r.left, r.bottom - r.top) if r.right > r.left else None
+
+    def _place(self, hwnd, rect) -> None:
+        if rect is None:
+            self.u.ShowWindow(hwnd, 0)                                      # SW_HIDE
+            return
+        x, y, cx, cy = rect
+        self.u.SetWindowPos(hwnd, self.w.HWND(-1), x, y, cx, cy, 0x10 | 0x40)   # HWND_TOPMOST, NOACTIVATE | SHOWWINDOW
+
+    def _tick(self) -> None:
+        with self.lock:
+            mode, card_on, dirty = self.mode, self.card_on, self.dirty
+            self.dirty = False
+        want_key = mode in ("select", "game")       # 快捷键只在选人和游戏里占用，平时不抢别的程序的
+        if want_key and self._hotkey is False:
+            self._hotkey = None                     # None：试过了都不行，这次选人 / 游戏里不再试
+            for name, mods, vk in HOTKEYS:
+                if self.u.RegisterHotKey(self.hwnd_labels, 1, mods | 0x4000, vk):      # MOD_NOREPEAT
+                    self._hotkey, HOTKEY["name"] = True, name
+                    break
+            if not self._hotkey:
+                log("数据卡的快捷键都被别的程序占用了：" + "、".join(h[0] for h in HOTKEYS))
+        elif not want_key and self._hotkey is not False:
+            if self._hotkey:
+                self.u.UnregisterHotKey(self.hwnd_labels, 1)
+            self._hotkey = False
+        client = self._rect("RCLIENT", "League of Legends") if mode == "select" else None
+        if self.demo and mode == "select" and client is None:
+            client = (100, 100, 1280, 720)
+        game = self._rect("RiotWindowClass", "League of Legends (TM) Client") if mode == "game" else None
+        host = client or game
+        card_rect = None
+        if card_on and host and self.card:
+            left, top, width, height = host
+            self.card_s = max(0.8, height / (720 if client else 1080))     # 客户端按 720 高、游戏按 1080 高缩放
+            cw, ch = self._card_size(self.card_s)
+            card_rect = (left + width - cw - round(width * 0.015), top + round(height * (0.14 if client else 0.16)),
+                         cw, ch)
+        state = {"labels": client, "card": card_rect}
+        if state != self._last or dirty:
+            self._place(self.hwnd_labels, client)
+            self._place(self.hwnd_card, card_rect)
+            for h in (self.hwnd_labels, self.hwnd_card):
+                self.u.InvalidateRect(h, None, True)
+            self._last = state
+
+    # -------- 画
+    def _font(self, px: int, bold: bool = False):
+        return self.g.CreateFontW(-max(px, 9), 0, 0, 0, 700 if bold else 400, 0, 0, 0, 1, 0, 0, 5, 0,
+                                  "Microsoft YaHei UI")                    # CLEARTYPE_QUALITY
+
+    def _measure(self, dc, text: str) -> tuple[int, int]:
+        size = self.w.SIZE()
+        self.g.GetTextExtentPoint32W(dc, text, len(text), size)
+        return size.cx, size.cy
+
+    def _box(self, dc, x, y, cx, cy, r) -> None:
+        brush, pen = self.g.CreateSolidBrush(self.COLORS["bg"]), self.g.CreatePen(0, 1, self.COLORS["border"])
+        ob, op = self.g.SelectObject(dc, brush), self.g.SelectObject(dc, pen)
+        self.g.RoundRect(dc, x, y, x + cx, y + cy, r, r)
+        self.g.SelectObject(dc, ob), self.g.SelectObject(dc, op)
+        self.g.DeleteObject(brush), self.g.DeleteObject(pen)
+
+    def _text(self, dc, x, y, text, color) -> None:
+        self.g.SetTextColor(dc, self.COLORS.get(color, self.COLORS["text"]))
+        self.g.TextOutW(dc, x, y, text, len(text))
+
+    def _card_size(self, s: float) -> tuple[int, int]:
+        dc = self.g.CreateCompatibleDC(None)
+        font = self._font(round(13 * s))
+        old = self.g.SelectObject(dc, font)
+        width, line = 0, round(20 * s)
+        for row in self.card or []:
+            x = 0
+            for seg in row:
+                if len(seg) > 2:
+                    x = max(x, round(seg[2] * s))
+                x += self._measure(dc, seg[0])[0]
+            width = max(width, x)
+        self.g.SelectObject(dc, old)
+        self.g.DeleteObject(font)
+        self.g.DeleteDC(dc)
+        pad = round(12 * s)
+        return width + 2 * pad, line * len(self.card or []) + 2 * pad - round(4 * s)
+
+    def _paint(self, hwnd) -> None:
+        ps = self.PAINTSTRUCT()
+        hdc = self.u.BeginPaint(hwnd, ps)
+        rc = self.w.RECT()
+        self.u.GetClientRect(hwnd, rc)
+        cx, cy = rc.right, rc.bottom
+        if cx > 0 and cy > 0:
+            mem = self.g.CreateCompatibleDC(hdc)
+            bmp = self.g.CreateCompatibleBitmap(hdc, cx, cy)
+            oldbmp = self.g.SelectObject(mem, bmp)
+            key = self.g.CreateSolidBrush(self.KEY)
+            self.u.FillRect(mem, rc, key)
+            self.g.DeleteObject(key)
+            self.g.SetBkMode(mem, 1)                                        # TRANSPARENT
+            with self.lock:
+                labels, card = list(self.labels), self.card
+            if hwnd == self.hwnd_labels:
+                self._paint_labels(mem, cx / 1280, labels)
+            elif card:
+                self._paint_card(mem, cx, cy, card)
+            self.g.BitBlt(hdc, 0, 0, cx, cy, mem, 0, 0, 0x00CC0020)         # SRCCOPY
+            self.g.SelectObject(mem, oldbmp)
+            self.g.DeleteObject(bmp)
+            self.g.DeleteDC(mem)
+        self.u.EndPaint(hwnd, ps)
+
+    def _paint_labels(self, dc, s: float, labels: list) -> None:
+        font = self._font(round(12 * s), bold=True)
+        small = self._font(round(11 * s), bold=True)                       # roll 池格子里的用小一号
+        old = self.g.SelectObject(dc, font)
+        for lab in labels:
+            self.g.SelectObject(dc, small if lab["align"] == "center" else font)
+            tw, th = self._measure(dc, lab["text"])
+            padx, pady = round((3 if lab["align"] == "center" else 5) * s), 0
+            bw, bh = tw + 2 * padx, th + 2 * pady
+            x = round(lab["x"] * s) - (bw // 2 if lab["align"] == "center" else 0)
+            y = round(lab["y"] * s)
+            self._box(dc, x, y, bw, bh, round(6 * s))
+            self._text(dc, x + padx, y + pady, lab["text"], lab["color"])
+        self.g.SelectObject(dc, old)
+        self.g.DeleteObject(font)
+        self.g.DeleteObject(small)
+
+    def _paint_card(self, dc, width: int, height: int, card: list) -> None:
+        s = self.card_s
+        self._box(dc, 0, 0, width, height, round(12 * s))
+        font, bold = self._font(round(13 * s)), self._font(round(14 * s), bold=True)
+        old = self.g.SelectObject(dc, font)
+        pad, line = round(12 * s), round(20 * s)
+        for i, row in enumerate(card):
+            x, y = pad, pad + i * line
+            for seg in row:
+                if len(seg) > 2:
+                    x = max(x, pad + round(seg[2] * s))
+                self.g.SelectObject(dc, bold if seg[1] == "title" else font)
+                self._text(dc, x, y, seg[0], seg[1])
+                x += self._measure(dc, seg[0])[0]
+        self.g.SelectObject(dc, old)
+        self.g.DeleteObject(font)
+        self.g.DeleteObject(bold)
+
+
+def overlay_feeder(stats: Stats, overlay: Overlay, stop) -> None:
+    """每秒看一次客户端：选人阶段（有 roll 池的模式）写头像胜率，游戏里只留数据卡；别的时候都藏起来。"""
+    mine = 0                                    # 选人时用的英雄：进游戏以后数据卡还显示它
+    while not stop.is_set():
+        conn = CLIENT.get("conn")
+        if not OVERLAY_ON["on"] or not conn:
+            overlay.update(None)
+            stop.wait(2)
+            continue
+        try:
+            lcu = Lcu(*conn)
+            phase = lcu.get("/lol-gameflow/v1/gameflow-phase")
+            if phase == "ChampSelect":
+                session = lcu.get("/lol-champ-select/v1/session")
+                if session.get("benchEnabled"):                     # 大乱斗、Mayhem 这类有 roll 池的模式
+                    stats.refresh()
+                    mine = my_champion(session) or mine
+                    overlay.update("select", select_labels(session, stats),
+                                   champion_card(stats, mine) if mine and stats.ready() else None)
+                else:
+                    overlay.update(None)
+                stop.wait(1)
+                continue
+            if phase == "InProgress" and mine:
+                overlay.update("game", [], champion_card(stats, mine) if stats.ready() else None)
+            else:
+                overlay.update(None)
+                if phase not in ("InProgress", "WaitingForStats", "PreEndOfGame", "EndOfGame"):
+                    mine = 0
+        except Exception:
+            overlay.update(None)
+        stop.wait(2)
+
+
+OVERLAY_ON = {"on": True}
+
+
+def start_overlay(stop) -> Overlay | None:
+    if sys.platform != "win32":
+        return None
+    import threading
+    OVERLAY_ON["on"] = load_config().get("overlay", True)
+    overlay, stats = Overlay(), Stats()
+    overlay.start()
+    threading.Thread(target=overlay_feeder, args=(stats, overlay, stop), daemon=True).start()
+    return overlay
+
+
+def overlay_demo(seconds: int = 20) -> None:
+    """不进选人也能看效果：假的 roll 池和队伍，用真实数据画在客户端上（没开客户端就画在屏幕左上角）。"""
+    import threading
+    stats = Stats()
+    stats.refresh(force=True)
+    session = {"benchEnabled": True, "localPlayerCellId": 0,
+               "benchChampions": [{"championId": c} for c in (157, 4, 92, 103, 22, 17, 51, 99, 412, 0)],
+               "myTeam": [{"cellId": i, "championId": c} for i, c in enumerate((157, 266, 25, 86, 222))]}
+    ov = Overlay(demo=True)
+    ov.update("select", select_labels(session, stats), champion_card(stats, 157))
+    ov.card_on = True
+    threading.Thread(target=ov.run, daemon=True).start()
+    time.sleep(seconds)
+
+
 def run_tray(args) -> None:
     import threading
 
@@ -1918,6 +2553,11 @@ def run_tray(args) -> None:
             log(f"发送设置：{'、'.join(MODE_NAMES[m] for m in sorted(SEND_MODES)) or '（全部关闭）'}")
         return MenuItem(name, toggle, checked=lambda: key in SEND_MODES)
 
+    def toggle_overlay():
+        OVERLAY_ON["on"] = not OVERLAY_ON["on"]
+        save_config_value("overlay", OVERLAY_ON["on"])
+        log(f"英雄胜率显示：{'开' if OVERLAY_ON['on'] else '关'}")
+
     tray = Tray(APP_NAME, [
         MenuItem(lambda: STATUS["text"], enabled=False),
         MenuItem(f"版本 {HELPER_VERSION}", enabled=False),
@@ -1931,6 +2571,10 @@ def run_tray(args) -> None:
                      checked=lambda: league_locale_now() not in ("zh_CN", None))]),
         MenuItem("绑定 Discord（获取绑定码）", in_thread(bind_dialog)),
         MenuItem("发送哪些对局", submenu=[mode_item(k, n) for k, n, _q in SEND_MODE_TABLE]),
+        MenuItem("英雄胜率显示", submenu=[
+            MenuItem("大乱斗选人时显示胜率", toggle_overlay, checked=lambda: OVERLAY_ON["on"]),
+            MenuItem(lambda: f"{HOTKEY['name']}：显示 / 收起英雄数据卡", enabled=False),
+            MenuItem("英雄和海克斯数据来自 aramkit.cn", enabled=False)]),
         MenuItem("打开日志", open_log),
         MenuItem("开机自动启动", lambda: set_autostart(not autostart_enabled()),
                  checked=autostart_enabled, visible=FROZEN or PORTABLE),
@@ -1943,6 +2587,7 @@ def run_tray(args) -> None:
                  APP_NAME)
         threading.Thread(target=worker, args=(send, args.backfill, stop), daemon=True).start()
         threading.Thread(target=auto_check, daemon=True).start()
+        start_overlay(stop)
 
     tray.run(setup)
 
@@ -1969,6 +2614,17 @@ def run_console(args) -> None:
 
 def main() -> None:
     args = parse_args()
+    if args.overlay_demo:
+        overlay_demo(args.overlay_demo)
+        return
+    if args.overlay_only:
+        import threading
+        stop = threading.Event()
+        start_overlay(stop)
+        log("只显示英雄胜率 overlay（不发送对局），按 Ctrl+C 退出")
+        while True:
+            CLIENT["conn"] = find_client()
+            time.sleep(10)
     if args.check_update:                  # 测试打包后的 exe 能不能连上更新地址
         try:
             m = check_update()
