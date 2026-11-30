@@ -64,7 +64,7 @@ COMMON_DIRS = [r"C:\Riot Games\League of Legends", r"D:\Riot Games\League of Leg
 
 APP_NAME = "对战助手（ARAM群专用）"
 # 版本号：每次发新版（scripts/publish_helper.py）前加一，格式 年.月.日.第几版
-HELPER_VERSION = "2026.11.30.2"
+HELPER_VERSION = "2026.11.30.3"
 # 去哪里看有没有新版本（helper_config.json 里的 update_url 可以换掉它）
 DEFAULT_UPDATE_URL = "https://github.com/KirinFeng/aram-helper/releases/latest/download/latest.json"
 LOG_FILE = HERE / "对战助手.log"
@@ -1787,10 +1787,9 @@ STATS_DIR = HERE / "stats_cache"
 STATS_CHECK_HOURS = 6
 STATS_MIN_GAMES = 2000          # 某个英雄拿某个海克斯（或某个组合）少于这么多局就不列：样本太少，胜率不可靠
 STATS_RESOURCES = ("champions", "augments", "items", "summoner-spells")
-# 数据卡的快捷键：按顺序试，用第一个没被别的程序占用的（Ctrl+Shift+A 常被占；Ctrl+Alt+A 是 QQ 截图）
-HOTKEYS = (("Ctrl+Shift+X", 0x2 | 0x4, ord("X")), ("Ctrl+Shift+Z", 0x2 | 0x4, ord("Z")),
-           ("Ctrl+Alt+X", 0x2 | 0x1, ord("X")))
-HOTKEY = {"name": HOTKEYS[0][0]}
+# 数据卡的快捷键（Ctrl+Shift+A 在用户电脑上被别的程序占了；Ctrl+Alt+A 是 QQ 截图）
+CARD_HOTKEY = "Ctrl+Shift+X"
+CARD_KEYS = (0x11, 0x10, ord("X"))          # VK_CONTROL、VK_SHIFT、X
 CLIENT: dict = {"conn": None}   # worker 找到的客户端（端口, 密码），overlay 也用
 
 
@@ -2018,7 +2017,7 @@ def champion_card(stats: Stats, champ_id: int) -> list[list[tuple]]:
             rows.append([("  " + " + ".join(stats.name("augments", i) for i in c["ids"]), "text"),
                          (pct(c["wr"]), wr_color(c["wr"]), 290)])
     meta = stats.meta
-    rows.append([(f"{meta.get('version', '')} · {str(meta.get('date', ''))[5:]} · {HOTKEY['name']} 收起", "dim")])
+    rows.append([(f"{meta.get('version', '')} · {str(meta.get('date', ''))[5:]} · {CARD_HOTKEY} 收起", "dim")])
     return rows
 
 
@@ -2044,7 +2043,8 @@ class Overlay:
         self.hwnd_labels = self.hwnd_card = None
         self.card_s = 1.0                   # 数据卡的缩放比例（_tick 按客户端 / 游戏窗口的高度算）
         self._last = {}
-        self._hotkey = False
+        self._host = None                   # 客户端 / 游戏窗口在最前面时是它的位置
+        self._down = False
 
     def update(self, mode=None, labels=None, card=None) -> None:
         with self.lock:
@@ -2102,8 +2102,7 @@ class Overlay:
             "GetAncestor": (w.HWND, [w.HWND, w.UINT]),
             "IsIconic": (w.BOOL, [w.HWND]),
             "IsWindowVisible": (w.BOOL, [w.HWND]),
-            "RegisterHotKey": (w.BOOL, [w.HWND, ctypes.c_int, w.UINT, w.UINT]),
-            "UnregisterHotKey": (w.BOOL, [w.HWND, ctypes.c_int]),
+            "GetAsyncKeyState": (ctypes.c_short, [ctypes.c_int]),
             "SetTimer": (ctypes.c_size_t, [w.HWND, ctypes.c_size_t, w.UINT, w.LPVOID]),
             "GetMessageW": (w.BOOL, [ctypes.POINTER(w.MSG), w.HWND, w.UINT, w.UINT]),
             "TranslateMessage": (w.BOOL, [ctypes.POINTER(w.MSG)]),
@@ -2156,7 +2155,8 @@ class Overlay:
             self.u.RegisterClassExW(wc)
             self.hwnd_labels = self._window("ARAM overlay")
             self.hwnd_card = self._window("ARAM card")
-            self.u.SetTimer(self.hwnd_labels, 1, 150, None)
+            self.u.SetTimer(self.hwnd_labels, 1, 150, None)                 # 1：位置和显示
+            self.u.SetTimer(self.hwnd_labels, 2, 40, None)                  # 2：看快捷键有没有按下
             msg = self.w.MSG()
             while self.u.GetMessageW(msg, None, 0, 0) > 0:
                 self.u.TranslateMessage(msg)
@@ -2167,11 +2167,10 @@ class Overlay:
     def _wndproc(self, hwnd, msg, wparam, lparam):
         try:
             if msg == 0x0113:                                               # WM_TIMER
-                self._tick()
-                return 0
-            if msg == 0x0312:                                               # WM_HOTKEY
-                self.toggle_card()
-                self._tick()
+                if wparam == 2:
+                    self._keys()
+                else:
+                    self._tick()
                 return 0
             if msg == 0x000F:                                               # WM_PAINT
                 self._paint(hwnd)
@@ -2203,28 +2202,30 @@ class Overlay:
         x, y, cx, cy = rect
         self.u.SetWindowPos(hwnd, self.w.HWND(-1), x, y, cx, cy, 0x10 | 0x40)   # HWND_TOPMOST, NOACTIVATE | SHOWWINDOW
 
+    def _keys(self) -> None:
+        """快捷键：直接看键盘上这几个键是不是都按着（按下那一刻切换一次）。
+        不用 RegisterHotKey：用它时选人能打开数据卡，进了游戏按了没反应、关不掉（2026-11-30 用户实测），
+        应该是游戏用「原始输入」读键盘、屏蔽了别的程序注册的快捷键（RIDEV_NOHOTKEYS）。
+        只在客户端 / 游戏在最前面时才认。"""
+        down = all(self.u.GetAsyncKeyState(vk) & 0x8000 for vk in CARD_KEYS)
+        if down and not self._down and self._host:
+            self.toggle_card()
+            self._tick()
+        self._down = down
+
     def _tick(self) -> None:
         with self.lock:
             mode, card_on, dirty = self.mode, self.card_on, self.dirty
             self.dirty = False
-        want_key = mode in ("select", "game")       # 快捷键只在选人和游戏里占用，平时不抢别的程序的
-        if want_key and self._hotkey is False:
-            self._hotkey = None                     # None：试过了都不行，这次选人 / 游戏里不再试
-            for name, mods, vk in HOTKEYS:
-                if self.u.RegisterHotKey(self.hwnd_labels, 1, mods | 0x4000, vk):      # MOD_NOREPEAT
-                    self._hotkey, HOTKEY["name"] = True, name
-                    break
-            if not self._hotkey:
-                log("数据卡的快捷键都被别的程序占用了：" + "、".join(h[0] for h in HOTKEYS))
-        elif not want_key and self._hotkey is not False:
-            if self._hotkey:
-                self.u.UnregisterHotKey(self.hwnd_labels, 1)
-            self._hotkey = False
+        if mode is None and card_on:                # 离开选人 / 游戏就收起，下次选人从收起的状态开始
+            with self.lock:
+                self.card_on = card_on = False
         client = self._rect("RCLIENT", "League of Legends") if mode == "select" else None
         if self.demo and mode == "select" and client is None:
             client = (100, 100, 1280, 720)
         game = self._rect("RiotWindowClass", "League of Legends (TM) Client") if mode == "game" else None
         host = client or game
+        self._host = host
         card_rect = None
         if card_on and host and self.card:
             left, top, width, height = host
@@ -2573,7 +2574,7 @@ def run_tray(args) -> None:
         MenuItem("发送哪些对局", submenu=[mode_item(k, n) for k, n, _q in SEND_MODE_TABLE]),
         MenuItem("英雄胜率显示", submenu=[
             MenuItem("大乱斗选人时显示胜率", toggle_overlay, checked=lambda: OVERLAY_ON["on"]),
-            MenuItem(lambda: f"{HOTKEY['name']}：显示 / 收起英雄数据卡", enabled=False),
+            MenuItem(f"{CARD_HOTKEY}：显示 / 收起英雄数据卡", enabled=False),
             MenuItem("英雄和海克斯数据来自 aramkit.cn", enabled=False)]),
         MenuItem("打开日志", open_log),
         MenuItem("开机自动启动", lambda: set_autostart(not autostart_enabled()),
