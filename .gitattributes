@@ -1,0 +1,2 @@
+# 所有文本文件一律用 LF：Release 里的 custom_game_helper.py 要和 aram-bot 里那份逐字节一样（发布脚本会核对 SHA-256）
+* text=auto eol=lf
