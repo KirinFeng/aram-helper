@@ -17,6 +17,8 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"        # GitHub 的 Windows 机器默认是英文编码，打印中文会报错
     steps:
       - uses: actions/checkout@v4
         with:
