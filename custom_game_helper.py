@@ -64,7 +64,7 @@ COMMON_DIRS = [r"C:\Riot Games\League of Legends", r"D:\Riot Games\League of Leg
 
 APP_NAME = "对战助手（ARAM群专用）"
 # 版本号：每次发新版（scripts/publish_helper.py）前加一，格式 年.月.日.第几版
-HELPER_VERSION = "2026.12.2.2"
+HELPER_VERSION = "2026.12.2.3"
 # 去哪里看有没有新版本（helper_config.json 里的 update_url 可以换掉它）
 DEFAULT_UPDATE_URL = "https://github.com/KirinFeng/aram-helper/releases/latest/download/latest.json"
 LOG_FILE = HERE / "对战助手.log"
@@ -1820,11 +1820,13 @@ OVERLAY_TEXT = {
               "skills": "     加点  ", "augments": "海克斯", "combos": "组合", "synergy": "海克斯联动出装",
               "slot": "第{}件 ", "hide": "{} 收起", "aug_wr": "胜率 {}", "aug_wr_gain": "胜率 {}  收益率 {}",
               "aug_global": "全服胜率 {}", "combo": "组合胜率 {}", "col_wr": "胜率", "col_gain": "收益率",
+              "no_data": "暂无数据",
               "builds_hint": "胜率（收益率）", "synergy_hint": "出它的胜率（比不出高）"},
     "en-US": {"wr": "WR {}", "fail": "Couldn't download details, will retry", "builds": "Builds",
               "spells": "Spells  ", "skills": "     Skills  ", "augments": "Augments", "combos": "Combos",
               "synergy": "Augment item synergy", "slot": "Item {} ", "hide": "{} to hide", "aug_wr": "WR {}",
               "aug_wr_gain": "WR {}  vs avg {}", "aug_global": "Global WR {}", "combo": "Combo WR {}",
+              "no_data": "No data",
               "col_wr": "WR", "col_gain": "vs avg", "builds_hint": "WR (vs avg)", "synergy_hint": "WR (vs not buying)"},
 }
 
@@ -2838,6 +2840,21 @@ AUG_CARD_CX = (593, 960, 1328)          # 三张卡片的中心 x
 AUG_CARD_HALF, AUG_CARD_Y = 158, (195, 718)
 AUG_NAME_HALF, AUG_NAME_Y = 160, (422, 466)     # 卡片上的海克斯名字
 AUG_TAG_HALF, AUG_TAG_Y = 120, (458, 484)       # 名字下面那一行小字：海克斯是「伤害」「功能」…，属性锻造器写「属性锻造器」
+# 卡片上沿的亮边框：三张都亮才算面板开着，开着才跑 OCR（平时打游戏一个字都不读）。
+# 2026-12-02 量过：三选一截图三张都是 100%（死了画面变暗的也是），平时打游戏最低 30%
+AUG_EDGE_HALF, AUG_EDGE_Y = 130, (190, 206)
+AUG_EDGE_LUMA, AUG_EDGE_MIN = 110, 0.9
+
+
+def edge_bright(px: bytes, width: int, height: int) -> float:
+    """BGRA 像素里最亮的那一行：亮度超过 AUG_EDGE_LUMA 的点占多少（每 3 个点看一个）。"""
+    best, stride = 0.0, width * 4
+    for y in range(height):
+        row = px[y * stride:(y + 1) * stride]
+        pts = range(0, stride, 12)
+        lit = sum(1 for x in pts if (row[x + 2] * 299 + row[x + 1] * 587 + row[x] * 114) // 1000 > AUG_EDGE_LUMA)
+        best = max(best, lit / len(pts))
+    return best
 # 属性锻造器（护甲碎片、力量碎片…）也是三张卡，但不是海克斯：不标胜率。小字常读不全（「属性锻」「属性造器」），
 # 所以「锻造」「属性」有一个就算；海克斯的小字是「伤害」「功能」「速度」「任务线」之类
 ANVIL_WORDS = ("锻造", "属性", "anvil")
@@ -2872,6 +2889,8 @@ def augment_layout(width: int, height: int) -> list[dict]:
                              cx + round(AUG_CARD_HALF * k), round(AUG_CARD_Y[1] * k)),
                     "name": (cx - round(AUG_NAME_HALF * k), round(AUG_NAME_Y[0] * k),
                              cx + round(AUG_NAME_HALF * k), round(AUG_NAME_Y[1] * k)),
+                    "edge": (cx - round(AUG_EDGE_HALF * k), round(AUG_EDGE_Y[0] * k),
+                             cx + round(AUG_EDGE_HALF * k), round(AUG_EDGE_Y[1] * k)),
                     "tag": (cx - round(AUG_TAG_HALF * k), round(AUG_TAG_Y[0] * k),
                             cx + round(AUG_TAG_HALF * k), round(AUG_TAG_Y[1] * k))})
     return out
@@ -2888,7 +2907,9 @@ def augment_labels(choices: list[dict], layout: list[dict], lang: str = "zh-CN")
         if not c:                                           # 这张没认出来：不写
             continue
         k, top = place["k"], place["card"][1]
-        if c["global"]:
+        if c.get("wr") is None:                         # aramkit 没这个海克斯的数据（新的、或者这个版本没开放）
+            text = overlay_text(lang, "no_data")
+        elif c["global"]:
             text = overlay_text(lang, "aug_global", pct(c["wr"]))
         elif c.get("delta") is not None:
             text = overlay_text(lang, "aug_wr_gain", pct(c["wr"]), f"{c['delta'] * 100:+.1f}%")
@@ -3010,8 +3031,10 @@ def augment_watcher(stats: Stats, overlay: Overlay, stop) -> None:
                     log(f"这台电脑没装「{lang}」的文字识别，三选一胜率用不了（要在 Windows 设置里加这种语言）")
                 stats.refresh()
                 wanted = set(stats.names.get("zh-CN", {}).get("augments", {}))
+                # aramkit 有数据的 + 客户端里所有大乱斗海克斯（ARAM_ 开头）：没数据的也要认得出，不然会被认成名字像的别的
                 names = {a["id"]: a.get("nameTRA") for a in lcu.get("/lol-game-data/assets/v1/cherry-augments.json")
-                         if str(a["id"]) in wanted and a.get("nameTRA")}
+                         if a.get("nameTRA") and (str(a["id"]) in wanted
+                                                  or str(a.get("augmentNameId", "")).startswith("ARAM_"))}
                 if not names:                                  # 数据还没下载好：下一圈再准备
                     ocr = None
                     stop.wait(5)
@@ -3032,16 +3055,22 @@ def augment_watcher(stats: Stats, overlay: Overlay, stop) -> None:
                 continue
             last_ocr = time.monotonic()
             found, texts = {}, {}
-            for i in (1, 0, 2):
-                x0, y0, x1, y1 = layout[i]["name"]
-                text = re.sub(r"\s+", "", ocr.read(x1 - x0, y1 - y0,
-                                                    screen.grab(rect[0] + x0, rect[1] + y0, x1 - x0, y1 - y0)))
-                texts[i] = text
-                aid = identify_augment(text, names)[0]
-                if aid is not None:
-                    found[i] = aid
-                if i == 1 and not offered and len(text) < 2:     # 没开面板时中间那里一般没字：不读另外两张（省电）
-                    break
+            if all(edge_bright(screen.grab(rect[0] + p["edge"][0], rect[1] + p["edge"][1],
+                                           p["edge"][2] - p["edge"][0], p["edge"][3] - p["edge"][1]),
+                               p["edge"][2] - p["edge"][0], p["edge"][3] - p["edge"][1]) >= AUG_EDGE_MIN
+                   for p in layout):
+                for i in range(3):                             # 面板开着：三张都读；认不出的放大 2 倍再读一次
+                    x0, y0, x1, y1 = layout[i]["name"]
+                    px = screen.grab(rect[0] + x0, rect[1] + y0, x1 - x0, y1 - y0)
+                    text = re.sub(r"\s+", "", ocr.read(x1 - x0, y1 - y0, px))
+                    aid = identify_augment(text, names)[0]
+                    if aid is None:                            # 很短的名字（两个字）常常读不出来，放大以后好些
+                        text2 = re.sub(r"\s+", "", ocr.read((x1 - x0) * 2, (y1 - y0) * 2, upscale(px, x1 - x0, y1 - y0, 2)))
+                        aid = identify_augment(text2, names)[0]
+                        text = text2 if aid is not None or len(text2) > len(text) else text
+                    texts[i] = text
+                    if aid is not None:
+                        found[i] = aid
             if offered or found:                               # 面板开着时有字但认不出：记一次，方便查是哪个海克斯
                 for i, text in texts.items():                  # （没开面板时读到的是游戏画面上的等级、名字，不记）
                     if i not in found and len(text) >= 2 and text not in unknown:
