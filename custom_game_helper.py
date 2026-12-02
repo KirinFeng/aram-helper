@@ -64,7 +64,7 @@ COMMON_DIRS = [r"C:\Riot Games\League of Legends", r"D:\Riot Games\League of Leg
 
 APP_NAME = "对战助手（ARAM群专用）"
 # 版本号：每次发新版（scripts/publish_helper.py）前加一，格式 年.月.日.第几版
-HELPER_VERSION = "2026.12.2.1"
+HELPER_VERSION = "2026.12.2.2"
 # 去哪里看有没有新版本（helper_config.json 里的 update_url 可以换掉它）
 DEFAULT_UPDATE_URL = "https://github.com/KirinFeng/aram-helper/releases/latest/download/latest.json"
 LOG_FILE = HERE / "对战助手.log"
@@ -2248,24 +2248,36 @@ def identify_augment(text: str, names: dict[int, str]) -> tuple[int | None, floa
     scored = augment_scores(text, names)
     if not scored:
         return None, 0.0
+    tied = [i for r, i in scored if r == scored[0][0] and name_key(names[i]) == name_key(names[scored[0][1]])]
+    if len(tied) > 1:
+        # 去掉标点后名字一样（「罪恶快感」和「罪恶快感！」是两个海克斯）：拿带标点的原文再比一次
+        import difflib
+        raw = re.sub(r"\s+", "", text or "")
+        pick = max(tied, key=lambda i: difflib.SequenceMatcher(None, raw, re.sub(r"\s+", "", names[i])).ratio())
+        return pick, scored[0][0]
     best, best_id = scored[0]
     second = scored[1][0] if len(scored) > 1 else 0.0
     if best >= 0.8 and best - second >= 0.1:
         return best_id, best
     # OCR 常常错一个字（「魔法飞弹」读成「魔法飞禅」只有 0.75，2026-12-01 实测）：
     # 读到至少 2 个字、最像的明显比第二像的像（高出 0.25），也算认出来
-    if best >= 0.6 and best - second >= 0.25 and len(re.sub(r"\s+", "", text or "")) >= 2:
+    if best >= 0.6 and best - second >= 0.25 and len(name_key(text)) >= 2:
         return best_id, best
     return None, best
+
+
+def name_key(s: str) -> str:
+    """比较名字时只看字：去掉空格和标点（OCR 常漏读「小蜜蜂！！！」的感叹号、「升级：」的冒号，2026-12-02 实测）。"""
+    return re.sub(r"[\W_]+", "", s or "").lower()
 
 
 def augment_scores(text: str, names: dict[int, str]) -> list[tuple[float, int]]:
     """读出来的名字和每个海克斯名字的相似度，最像的在前。"""
     import difflib
-    clean = re.sub(r"\s+", "", text or "")
+    clean = name_key(text)
     if not clean:
         return []
-    return sorted(((difflib.SequenceMatcher(None, clean, re.sub(r"\s+", "", n)).ratio(), i)
+    return sorted(((difflib.SequenceMatcher(None, clean, name_key(n)).ratio(), i)
                    for i, n in names.items()), reverse=True)
 
 
