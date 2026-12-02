@@ -64,7 +64,7 @@ COMMON_DIRS = [r"C:\Riot Games\League of Legends", r"D:\Riot Games\League of Leg
 
 APP_NAME = "对战助手（ARAM群专用）"
 # 版本号：每次发新版（scripts/publish_helper.py）前加一，格式 年.月.日.第几版
-HELPER_VERSION = "2026.11.30.3"
+HELPER_VERSION = "2026.12.1.1"
 # 去哪里看有没有新版本（helper_config.json 里的 update_url 可以换掉它）
 DEFAULT_UPDATE_URL = "https://github.com/KirinFeng/aram-helper/releases/latest/download/latest.json"
 LOG_FILE = HERE / "对战助手.log"
@@ -191,7 +191,7 @@ SEND_MODE_TABLE = [
     ("custom", "内战（自定义房间）", None),
     ("normal", "召唤师峡谷匹配", {400, 430, 480, 490}),
     ("ranked", "排位", {420, 440}),
-    ("arena", "斗魂竞技场", {1700, 1710}),
+    ("arena", "斗魂竞技场", {1700, 1710, 1750}),
     ("bots", "人机", {830, 840, 850, 870, 880, 890}),
     ("tft", "云顶之弈", None),
 ]
@@ -1786,10 +1786,103 @@ STATS_SITES = (("https://aramkit.com", "https://data.aramkit.com"),
 STATS_DIR = HERE / "stats_cache"
 STATS_CHECK_HOURS = 6
 STATS_MIN_GAMES = 2000          # 某个英雄拿某个海克斯（或某个组合）少于这么多局就不列：样本太少，胜率不可靠
-STATS_RESOURCES = ("champions", "augments", "items", "summoner-spells")
+STATS_RESOURCES = ("champions", "augments", "items", "summoner-spells", "archetypes")
+STATS_LANGS = ("zh-CN", "en-US")        # overlay 上的字跟着客户端语言：中文客户端用中文，别的语言都用英文
+OVERLAY_TEXT = {
+    "zh-CN": {"wr": "胜率 {}", "fail": "详细数据下载失败，稍后再试", "builds": "出装", "spells": "技能  ",
+              "skills": "     加点  ", "augments": "海克斯", "combos": "组合", "synergy": "海克斯联动出装",
+              "slot": "第{}件 ", "hide": "{} 收起", "aug_wr": "胜率 {}", "aug_wr_gain": "胜率 {}  收益率 {}",
+              "aug_global": "全服胜率 {}", "combo": "组合胜率 {}", "col_wr": "胜率", "col_gain": "收益率",
+              "builds_hint": "胜率（收益率）", "synergy_hint": "出它的胜率（比不出高）"},
+    "en-US": {"wr": "WR {}", "fail": "Couldn't download details, will retry", "builds": "Builds",
+              "spells": "Spells  ", "skills": "     Skills  ", "augments": "Augments", "combos": "Combos",
+              "synergy": "Augment item synergy", "slot": "Item {} ", "hide": "{} to hide", "aug_wr": "WR {}",
+              "aug_wr_gain": "WR {}  vs avg {}", "aug_global": "Global WR {}", "combo": "Combo WR {}",
+              "col_wr": "WR", "col_gain": "vs avg", "builds_hint": "WR (vs avg)", "synergy_hint": "WR (vs not buying)"},
+}
+
+
+def stats_lang(locale: str | None) -> str:
+    """客户端语言（zh_CN、en_US…）→ overlay 用哪种文字。"""
+    return "zh-CN" if (locale or "").startswith("zh") else "en-US"
+
+
+def overlay_text(lang: str, key: str, *args) -> str:
+    """overlay 上的固定文字（胜率、出装……）。"""
+    return OVERLAY_TEXT.get(lang, OVERLAY_TEXT["zh-CN"])[key].format(*args)
 # 数据卡的快捷键（Ctrl+Shift+A 在用户电脑上被别的程序占了；Ctrl+Alt+A 是 QQ 截图）
-CARD_HOTKEY = "Ctrl+Shift+X"
-CARD_KEYS = (0x11, 0x10, ord("X"))          # VK_CONTROL、VK_SHIFT、X
+# 快捷键（虚拟键码，修饰键在前）：all 是显示 / 隐藏全部 overlay，card 是英雄数据卡。
+# 托盘「英雄胜率显示」里可以改，存在 helper_config.json 的 hotkeys（2026-12-01 用户要求能自己设）
+HOTKEY_DEFAULTS = {"all": [0x11, 0x10, ord("Z")], "card": [0x11, 0x10, ord("X")]}
+HOTKEYS: dict[str, list[int]] = {k: list(v) for k, v in HOTKEY_DEFAULTS.items()}
+MODIFIER_NAMES = {0x11: "Ctrl", 0x10: "Shift", 0x12: "Alt"}
+KEY_NAMES = {0x20: "Space", 0x09: "Tab", 0x0D: "Enter", 0x08: "Backspace", 0x2D: "Insert", 0x2E: "Delete",
+             0x24: "Home", 0x23: "End", 0x21: "PageUp", 0x22: "PageDown", 0x25: "←", 0x26: "↑", 0x27: "→",
+             0x28: "↓", 0xC0: "`", 0xBD: "-", 0xBB: "=", 0xDB: "[", 0xDD: "]", 0xDC: "\\", 0xBA: ";",
+             0xDE: "'", 0xBC: ",", 0xBE: ".", 0xBF: "/", 0x13: "Pause", 0x91: "ScrollLock"}
+
+
+def key_name(vk: int) -> str:
+    if vk in MODIFIER_NAMES:
+        return MODIFIER_NAMES[vk]
+    if 0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5A:
+        return chr(vk)
+    if 0x70 <= vk <= 0x87:
+        return f"F{vk - 0x6F}"
+    if 0x60 <= vk <= 0x69:
+        return f"Num{vk - 0x60}"
+    return KEY_NAMES.get(vk, f"键{vk}")
+
+
+def hotkey_name(vks: list[int]) -> str:
+    """[0x11, 0x10, 0x58] → "Ctrl+Shift+X"（修饰键按 Ctrl、Shift、Alt 的顺序）。"""
+    order = [0x11, 0x10, 0x12]
+    mods = [m for m in order if m in vks]
+    return "+".join(key_name(v) for v in mods + [v for v in vks if v not in order])
+
+
+def check_hotkey(vks: list[int], kind: str) -> str | None:
+    """新快捷键能不能用：不能用就返回原因。单个字母 / 数字 / 空格会在打字、放技能时误触，要配 Ctrl/Shift/Alt。"""
+    keys = [v for v in vks if v not in MODIFIER_NAMES]
+    if len(keys) != 1:
+        return "要按一个普通键（可以加 Ctrl / Shift / Alt）"
+    if len(keys) == len(vks) and (0x30 <= keys[0] <= 0x39 or 0x41 <= keys[0] <= 0x5A or keys[0] in (0x20, 0x09, 0x0D)):
+        return f"单独的 {key_name(keys[0])} 打字、放技能时会误触，请加上 Ctrl / Shift / Alt"
+    for other, used in HOTKEYS.items():
+        if other != kind and sorted(used) == sorted(vks):
+            return f"{hotkey_name(vks)} 已经用在另一个快捷键上了"
+    return None
+
+
+def load_hotkeys() -> None:
+    saved = load_config().get("hotkeys") or {}
+    for kind, default in HOTKEY_DEFAULTS.items():
+        vks = saved.get(kind)
+        HOTKEYS[kind] = [int(v) for v in vks] if isinstance(vks, list) and vks else list(default)
+
+
+def record_hotkey(seconds: float = 6) -> list[int] | None:
+    """等用户按下一个组合键（改快捷键用）：返回 [修饰键…, 键]；按 Esc 或超时返回 None。"""
+    import ctypes
+    u = ctypes.WinDLL("user32")
+    u.GetAsyncKeyState.restype, u.GetAsyncKeyState.argtypes = ctypes.c_short, [ctypes.c_int]
+    skip = {0x01, 0x02, 0x04, 0x05, 0x06, 0x10, 0x11, 0x12, 0x5B, 0x5C, *range(0xA0, 0xA6)}   # 鼠标、修饰键本身、Win
+    candidates = [vk for vk in range(0x08, 0xFF) if vk not in skip]
+
+    def pressed(vk):
+        return u.GetAsyncKeyState(vk) & 0x8000
+
+    end = time.time() + seconds
+    while time.time() < end and any(pressed(vk) for vk in candidates):   # 先等之前按着的键松开
+        time.sleep(0.02)
+    while time.time() < end:
+        for vk in candidates:
+            if pressed(vk):
+                if vk == 0x1B:                                              # Esc：取消
+                    return None
+                return [m for m in (0x11, 0x10, 0x12) if pressed(m)] + [vk]
+        time.sleep(0.02)
+    return None
 CLIENT: dict = {"conn": None}   # worker 找到的客户端（端口, 密码），overlay 也用
 
 
@@ -1813,22 +1906,47 @@ def _best(rows: list) -> dict:
     return min(rows, key=lambda r: r.get("rank", 999)) if rows else {}
 
 
+DETAIL_FORMAT = 5                     # 本机存的英雄详情的格式：改了 trim_detail 就加一，旧文件会重新下载
+
+
 def trim_detail(d: dict) -> dict:
     """英雄详情（几百 KB）只留 overlay 要用的。"""
     champ = d.get("champion") or {}
     wr = (champ.get("stats") or {}).get("winRate") or 0
+    augments = d.get("augments") or {}
     augs = [{"id": a["id"], "wr": a["winRate"], "games": a.get("sampleCount", 0), "delta": a["winRate"] - wr}
-            for a in (d.get("augments") or {}).get("all") or [] if a.get("winRate") is not None]
+            for a in augments.get("all") or [] if a.get("winRate") is not None]
+    stages = {str(s): {str(a["id"]): [a["winRate"], a.get("sampleCount", 0)] for a in rows if a.get("winRate") is not None}
+              for s, rows in (augments.get("stages") or {}).items()}
     combos = [{"ids": c["augmentIds"], "wr": c["winRate"], "games": c.get("sampleCount", 0)}
               for c in sorted(d.get("augmentCombinations") or [], key=lambda c: c.get("rank", 999))]
-    builds = d.get("builds") or {}
-    group = builds.get("filtered") or next((v for v in builds.values() if isinstance(v, dict)), {})
-    profile = _best(_best(group.get("archetypes") or []).get("profiles") or [])
+    # 网站默认显示的「原始数据」（unfiltered）；「排除海克斯联动」（filtered）玩法少一些，只在没有原始数据时用
+    group = (d.get("builds") or {}).get("unfiltered") or (d.get("builds") or {}).get("filtered") or {}
+    builds = []                                    # 每种构筑玩法（暴击、战士、坦克……）里最好的一套出装
+    for arch in sorted(group.get("archetypes") or [], key=lambda a: a.get("rank", 999)):
+        p = _best(arch.get("profiles") or [])
+        if p.get("itemSet") and p.get("winRate") is not None:
+            builds.append({"key": arch.get("key"), "items": [i["id"] for i in p["itemSet"]],
+                           "wr": p["winRate"], "delta": p["winRate"] - wr, "pick": p.get("pickRate")})
+    # 海克斯联动出装：拿了某个海克斯时，第几件出某件装备的胜率（网站上带「联动」标记的那些）。
+    # wr 是出它的胜率，delta 是比不出它高多少（协同增益），pick 是拿了这个海克斯的人里出它的比例
+    items = d.get("items") or {}
+    slots = (items.get("unfiltered") or items.get("filtered") or {}).get("slots") or {}
+    # 没写 slot（不分第几件）的同一条数据会在每个位置各出现一次：只留一条，slot 记成 None
+    synergy, seen = [], set()
+    for rows in slots.values():
+        for it in rows:
+            for a in it.get("augmentSpecific") or []:
+                key = (a["id"], it["id"], a.get("slot"))
+                if a.get("winRate") is None or key in seen:
+                    continue
+                seen.add(key)
+                synergy.append({"aug": a["id"], "item": it["id"], "slot": a.get("slot"), "wr": a["winRate"],
+                                "delta": a.get("synergyDelta") or 0, "pick": a.get("pickRate"),
+                                "games": a.get("sampleCount", 0)})
     spells = _best(d.get("summoners") or [])
-    return {"wr": wr, "tier": champ.get("tier"), "rank": champ.get("rank"),
-            "augments": augs, "combos": combos,
-            "build": {"items": [i["id"] for i in profile.get("itemSet") or []], "wr": profile.get("winRate"),
-                      "delta": (profile["winRate"] - wr) if profile.get("winRate") else None},
+    return {"format": DETAIL_FORMAT, "wr": wr, "tier": champ.get("tier"), "rank": champ.get("rank"),
+            "augments": augs, "stages": stages, "combos": combos, "builds": builds, "synergy": synergy,
             "spells": [s["id"] for s in spells.get("spells") or []],
             "skills": _best(d.get("skills") or []).get("order")}
 
@@ -1841,7 +1959,8 @@ class Stats:
         self.dir, self.fetch = Path(folder), fetch or stats_get
         self.meta: dict = {}                       # 数据版本 + 用的是哪个网站
         self.rank: dict[int, dict] = {}            # 英雄 ID → 全服胜率那一行
-        self.names: dict[str, dict] = {}           # champions / augments / items / summoner-spells → {ID: 名字}
+        self.names: dict[str, dict] = {}           # 语言 → champions / augments / items … → {ID: 名字}
+        self.lang = "zh-CN"                        # overlay 现在用哪种文字（overlay_feeder 按客户端语言设）
         self.details: dict[int, dict | None] = {}
         self.next_check = 0.0
         self.lock = threading.RLock()
@@ -1859,10 +1978,20 @@ class Stats:
     def _load(self) -> None:
         self.meta = self._read("meta.json") or {}
         self.rank = {int(r["id"]): r for r in (self._read("rankings.json") or [])}
-        self.names = {k: self._read(f"names-{k}.json") or {} for k in STATS_RESOURCES}
+        aug = self._read("aug-rankings.json")
+        if not isinstance(aug, dict):                  # 旧格式（只有全阶段的列表）：当成没有，下次刷新会重新下载
+            aug = {}
+        self.aug_rank = {int(r["id"]): r for r in aug.get("all") or []}
+        self.aug_stage = {str(s): {int(r["id"]): r for r in rows} for s, rows in (aug.get("stages") or {}).items()}
+        self.names = {lang: {k: self._read(f"names-{lang}-{k}.json") or {} for k in STATS_RESOURCES}
+                      for lang in STATS_LANGS}
 
     def ready(self) -> bool:
         return bool(self.rank)
+
+    @staticmethod
+    def _slim(rows) -> list[dict]:
+        return [{k: r.get(k) for k in ("id", "rank", "tier", "winRate", "sampleCount")} for r in rows or []]
 
     def refresh(self, force: bool = False) -> None:
         """看一下数据版本，变了就重新下载英雄胜率和名字。失败的话 10 分钟后再试，先用本机存的旧数据。"""
@@ -1882,22 +2011,32 @@ class Stats:
                         break
                 if not ver:
                     raise RuntimeError("网页里找不到数据版本（改版了？）")
-                if ver["data"] != self.meta.get("data") or not self.rank:
-                    rows = json.loads(self.fetch(f"{data_host}/{ver['data']}/stats/all/champion-rankings.json"))
-                    self._write("rankings.json", [{k: r.get(k) for k in ("id", "rank", "tier", "winRate", "sampleCount")}
-                                                  for r in rows.get("rows") or []])
+                if ver["data"] != self.meta.get("data") or not self.rank or not self.aug_rank:
+                    stats_url = f"{data_host}/{ver['data']}/stats/all"
+                    self._write("rankings.json",
+                                self._slim(json.loads(self.fetch(f"{stats_url}/champion-rankings.json")).get("rows")))
+                    aug = json.loads(self.fetch(f"{stats_url}/augment-rankings.json"))
+                    self._write("aug-rankings.json", {"all": self._slim(aug.get("all")),
+                                                      "stages": {s: self._slim(r) for s, r in (aug.get("stages") or {}).items()}})
                     for old in self.dir.glob("champ-*.json"):        # 旧版本的英雄详情作废
                         old.unlink(missing_ok=True)
                     self.details.clear()
-                if ver["resource"] != self.meta.get("resource") or not all(self.names.values()):
-                    for kind in STATS_RESOURCES:
-                        res = json.loads(self.fetch(f"{data_host}/{ver['resource']}/zh-CN/resources/{kind}.json"))
-                        if kind == "champions":                       # title 是「亚索」，name 是「疾风剑豪」：都留着
-                            names = {k: f"{v.get('title') or ''}·{v.get('name') or ''}".strip("·")
-                                     for k, v in res.items() if isinstance(v, dict)}
-                        else:
-                            names = {k: v.get("name") for k, v in res.items() if isinstance(v, dict)}
-                        self._write(f"names-{kind}.json", names)
+                if ver["resource"] != self.meta.get("resource") or not all(
+                        n for lang in self.names.values() for n in lang.values()):
+                    for lang in STATS_LANGS:
+                        for kind in STATS_RESOURCES:
+                            res = json.loads(self.fetch(f"{data_host}/{ver['resource']}/{lang}/resources/{kind}.json"))
+                            if kind == "champions":
+                                # 存成「短名·全名」：中文 title 是「亚索」、name 是「疾风剑豪」；英文反过来
+                                short, full = ("title", "name") if lang == "zh-CN" else ("name", "title")
+                                names = {k: f"{v.get(short) or ''}·{v.get(full) or ''}".strip("·")
+                                         for k, v in res.items() if isinstance(v, dict)}
+                            else:
+                                names = {k: v.get("name") for k, v in res.items() if isinstance(v, dict)}
+                            self._write(f"names-{lang}-{kind}.json", names)
+                    for old in self.dir.glob("names-*.json"):        # 上一版只存中文，文件名里没有语言
+                        if not old.name.startswith(tuple(f"names-{lang}-" for lang in STATS_LANGS)):
+                            old.unlink(missing_ok=True)
                 self._write("meta.json", dict(ver, host=data_host))
                 self._load()
                 self.next_check = time.time() + STATS_CHECK_HOURS * 3600
@@ -1909,30 +2048,47 @@ class Stats:
         return row.get("winRate") if row else None
 
     def name(self, kind: str, i) -> str:
-        return self.names.get(kind, {}).get(str(i)) or f"#{i}"
+        for lang in (self.lang, "zh-CN"):
+            n = self.names.get(lang, {}).get(kind, {}).get(str(i))
+            if n:
+                return n
+        return f"#{i}"
+
+    def t(self, key: str, *args) -> str:
+        return overlay_text(self.lang, key, *args)
 
     def champ_name(self, champ_id: int, full: bool = False) -> str:
         n = self.name("champions", champ_id)
         return n if full else n.split("·")[0]
 
-    def detail(self, champ_id: int) -> dict | None:
-        """某个英雄的海克斯、组合、出装：本机有就用本机的，没有才下载（一个英雄一个文件）。"""
-        champ_id = int(champ_id)
+    def _detail(self, key: str, path: str, trim):
+        """详情文件：本机有就用本机的，没有才下载（一个英雄 / 海克斯一个文件），只留要用的部分。"""
         with self.lock:
-            if champ_id in self.details:
-                return self.details[champ_id]
-            d = self._read(f"champ-{champ_id}.json")
+            if key in self.details:
+                return self.details[key]
+            d = self._read(f"{key}.json")
+            if not isinstance(d, dict) or d.get("format") != DETAIL_FORMAT:
+                d = None                                            # 没有，或者是旧版助手存的格式：重新下载
             if d is None and self.meta.get("data"):
                 try:
-                    raw = json.loads(self.fetch(f"{self.meta['host']}/{self.meta['data']}"
-                                                f"/stats/all/champion-details/{champ_id}.json"))
-                    d = trim_detail(raw)
-                    self._write(f"champ-{champ_id}.json", d)
+                    d = trim(json.loads(self.fetch(f"{self.meta['host']}/{self.meta['data']}/stats/all/{path}")))
+                    self._write(f"{key}.json", d)
                 except Exception as e:
-                    log(f"下载英雄 {champ_id} 的详细数据失败：{e}")
+                    log(f"下载 {path} 失败：{e}")
                     return None                                     # 不记住失败：下次再试
-            self.details[champ_id] = d
+            self.details[key] = d
             return d
+
+    def detail(self, champ_id: int) -> dict | None:
+        """某个英雄的海克斯、组合、出装。"""
+        return self._detail(f"champ-{int(champ_id)}", f"champion-details/{int(champ_id)}.json", trim_detail)
+
+    def augment_winrate(self, aug_id: int, stage: int | None = None) -> float | None:
+        """全服（不分英雄）这个海克斯的胜率；给了阶段就先用那个阶段的。"""
+        row = (self.aug_stage.get(str(stage)) or {}).get(int(aug_id)) if stage else None
+        if not row or (row.get("sampleCount") or 0) < STATS_MIN_GAMES:
+            row = self.aug_rank.get(int(aug_id))
+        return row.get("winRate") if row else None
 
 
 def pct(x: float | None) -> str:
@@ -1971,7 +2127,7 @@ def select_labels(session: dict, stats: Stats) -> list[dict]:
             continue
         wr = stats.winrate(champ)
         y = TEAM_CY + (i - (len(team) - 1) / 2) * TEAM_DY + TEAM_BELOW
-        labels.append({"x": TEAM_X, "y": y, "text": f"胜率 {pct(wr)}",
+        labels.append({"x": TEAM_X, "y": y, "text": stats.t("wr", pct(wr)),
                        "color": "gold" if p.get("cellId") == me else wr_color(wr), "align": "left"})
     return labels
 
@@ -1981,44 +2137,197 @@ def my_champion(session: dict) -> int:
     return next((p.get("championId") or 0 for p in session.get("myTeam") or [] if p.get("cellId") == me), 0)
 
 
-def champion_card(stats: Stats, champ_id: int) -> list[list[tuple]]:
-    """数据卡的每一行：[(文字, 颜色, 可选的列位置), …]。没有数据的项不写。"""
+def champion_card(stats: Stats, champ_id: int, picked: list[int] | None = None) -> list[list[tuple]]:
+    """数据卡的每一行：[(文字, 颜色, 可选的列位置), …]。没有数据的项不写。picked：这局已经拿到的海克斯。"""
     wr = stats.winrate(champ_id)
     row = stats.rank.get(int(champ_id)) or {}
     rows = [[(stats.champ_name(champ_id, full=True), "title"),
              (f"   {row.get('tier') or ''} #{row.get('rank') or '-'}", "gold"),
-             (f"   胜率 {pct(wr)}", wr_color(wr))]]
+             ("   " + stats.t("wr", pct(wr)), wr_color(wr))]]
     d = stats.detail(champ_id)
     if not d:
-        rows.append([("详细数据下载失败，稍后再试", "dim")])
+        rows.append([(stats.t("fail"), "dim")])
         return rows
-    b = d["build"]
-    if b["items"]:
-        delta = f" ({b['delta'] * 100:+.1f})" if b.get("delta") is not None else ""
-        rows.append([("出装  ", "dim"), (" › ".join(stats.name("items", i) for i in b["items"]), "text"),
-                     (f"  {pct(b['wr'])}{delta}", wr_color(b["wr"]))])
+    if d["builds"]:                                   # 每种构筑玩法一行：暴击 / 战士 / 特效 / 坦克……
+        rows.append([(stats.t("builds"), "dim"), ("    " + stats.t("builds_hint"), "dim")])
+        for b in d["builds"][:6]:
+            rows.append([("  " + stats.name("archetypes", b["key"]), "gold"),
+                         (" › ".join(stats.name("items", i) for i in b["items"]), "text", 70),
+                         (f"  {pct(b['wr'])} ({b['delta'] * 100:+.1f})", wr_color(b["wr"]))])
     line = []
     if d["spells"]:
-        line += [("技能  ", "dim"), (" + ".join(stats.name("summoner-spells", i) for i in d["spells"]), "text")]
+        line += [(stats.t("spells"), "dim"), (" + ".join(stats.name("summoner-spells", i) for i in d["spells"]), "text")]
     if d["skills"]:
-        line += [("     加点  ", "dim"), (d["skills"].replace(">", " > "), "text")]
+        line += [(stats.t("skills"), "dim"), (d["skills"].replace(">", " > "), "text")]
     if line:
         rows.append(line)
     augs = sorted((a for a in d["augments"] if a["games"] >= STATS_MIN_GAMES), key=lambda a: -a["wr"])[:8]
     if augs:
-        rows.append([("海克斯", "dim")])
+        rows.append([(stats.t("augments"), "dim"), (stats.t("col_wr"), "dim", 230), (stats.t("col_gain"), "dim", 290)])
         for a in augs:
             rows.append([("  " + stats.name("augments", a["id"]), "text"), (pct(a["wr"]), wr_color(a["wr"]), 230),
                          (f"{a['delta'] * 100:+.1f}", "good" if a["delta"] > 0 else "bad", 290)])
     combos = [c for c in d["combos"] if c["games"] >= STATS_MIN_GAMES][:3]
     if combos:
-        rows.append([("组合", "dim")])
+        rows.append([(stats.t("combos"), "dim"), (stats.t("col_wr"), "dim", 290)])
         for c in combos:
             rows.append([("  " + " + ".join(stats.name("augments", i) for i in c["ids"]), "text"),
                          (pct(c["wr"]), wr_color(c["wr"]), 290)])
+    # 海克斯联动出装：增益为正、样本够的，已经拿到的海克斯排前面（金色），其余按增益从高到低，共 5 条
+    mine = set(picked or [])
+    syn = sorted((s for s in d.get("synergy") or [] if s["delta"] > 0 and s["games"] >= STATS_MIN_GAMES),
+                 key=lambda s: (s["aug"] not in mine, -s["delta"]))[:5]
+    if syn:
+        rows.append([(stats.t("synergy"), "dim"), ("    " + stats.t("synergy_hint"), "dim")])
+        for s in syn:
+            rows.append([("  " + stats.name("augments", s["aug"]), "gold" if s["aug"] in mine else "text"),
+                         (f" → {stats.t('slot', s['slot']) if s['slot'] else ''}{stats.name('items', s['item'])}", "text"),
+                         (f"  {pct(s['wr'])} (+{s['delta'] * 100:.1f})", "good")])
     meta = stats.meta
-    rows.append([(f"{meta.get('version', '')} · {str(meta.get('date', ''))[5:]} · {CARD_HOTKEY} 收起", "dim")])
+    rows.append([(f"{meta.get('version', '')} · {str(meta.get('date', ''))[5:]} · {stats.t('hide', hotkey_name(HOTKEYS['card']))}",
+                  "dim")])
     return rows
+
+
+def augment_choice(stats: Stats, champ_id: int, aug_id: int, picked: list[int], stage: int | None = None) -> dict:
+    """三选一里某个海克斯的胜率（2026-12-01 用户定的规则）：
+    胜率：这个英雄这个阶段的 → 这个英雄全阶段的 → 全服这个阶段的 → 全服全阶段的（样本少于 STATS_MIN_GAMES 的跳过）
+    组合：已经拿了海克斯、这个英雄的组合里有「它 + 已拿的某一个」，就另外标出组合胜率；有好几组用局数最多的
+    （网站每个英雄只给前 10 组组合，所以大多数时候没有）。
+    返回 {"wr", "global"（是不是全服的）, "delta"（比这个英雄平时高多少，英雄的数据才有）, "combo"（组合胜率或 None）}"""
+    d = stats.detail(champ_id) or {"augments": [], "stages": {}, "combos": []}
+    base = stats.winrate(champ_id)
+    wr = None
+    row = (d.get("stages") or {}).get(str(stage), {}).get(str(aug_id)) if stage else None
+    if row and row[1] >= STATS_MIN_GAMES:
+        wr = row[0]
+    else:
+        a = next((a for a in d["augments"] if a["id"] == aug_id and a["games"] >= STATS_MIN_GAMES), None)
+        wr = a["wr"] if a else None
+    out = {"wr": wr, "global": wr is None, "delta": (wr - base) if wr is not None and base else None, "combo": None}
+    if wr is None:
+        out["wr"] = stats.augment_winrate(aug_id, stage)
+    hits = [c for c in d["combos"] if c["games"] >= STATS_MIN_GAMES and aug_id in c["ids"]
+            and any(p in c["ids"] for p in picked if p != aug_id)]
+    if hits:
+        out["combo"] = max(hits, key=lambda c: c["games"])["wr"]
+    return out
+
+
+def identify_augment(text: str, names: dict[int, str]) -> tuple[int | None, float]:
+    """卡片上读出来的名字（OCR，可能错一两个字、中文字之间有空格）→ (海克斯 ID, 相似度 0~1)。
+    最像的那个要 ≥0.8 并且比第二像的高出 0.1，不然当成没认出来。
+    （试过再比对图标：游戏里的图标画得更大、带外框，而且很多海克斯共用一个图标，比不准，2026-12-01 拿掉了）"""
+    scored = augment_scores(text, names)
+    if not scored:
+        return None, 0.0
+    best, best_id = scored[0]
+    second = scored[1][0] if len(scored) > 1 else 0.0
+    return (best_id, best) if best >= 0.8 and best - second >= 0.1 else (None, best)
+
+
+def augment_scores(text: str, names: dict[int, str]) -> list[tuple[float, int]]:
+    """读出来的名字和每个海克斯名字的相似度，最像的在前。"""
+    import difflib
+    clean = re.sub(r"\s+", "", text or "")
+    if not clean:
+        return []
+    return sorted(((difflib.SequenceMatcher(None, clean, re.sub(r"\s+", "", n)).ratio(), i)
+                   for i, n in names.items()), reverse=True)
+
+
+class WinOcr:
+    """Windows 自带的文字识别（Windows.Media.Ocr），只用 ctypes 调系统接口：不用装东西、不经过 PowerShell。
+    lang 是 "zh-Hans-CN" / "en-US" 这样的语言标签；系统里没装这种语言的识别时 ok 是 False。"""
+
+    def __init__(self, lang: str):
+        import ctypes
+        import uuid
+        from ctypes import wintypes as w
+        self.ct = ctypes
+        self.HSTRING = ctypes.c_void_p
+        c = ctypes.WinDLL("combase")
+        c.RoInitialize.argtypes = [ctypes.c_int]
+        c.WindowsCreateString.argtypes = [w.LPCWSTR, ctypes.c_uint32, ctypes.POINTER(self.HSTRING)]
+        c.WindowsDeleteString.argtypes = [self.HSTRING]
+        c.WindowsGetStringRawBuffer.argtypes = [self.HSTRING, ctypes.POINTER(ctypes.c_uint32)]
+        c.WindowsGetStringRawBuffer.restype = ctypes.c_void_p
+        c.RoGetActivationFactory.argtypes = [self.HSTRING, ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+        self.c, self.guid = c, lambda s: uuid.UUID(s).bytes_le
+        c.RoInitialize(1)                                                   # 多线程
+        P = ctypes.POINTER(ctypes.c_void_p)
+        statics = self._factory("Windows.Media.Ocr.OcrEngine", "5BFFA85A-3384-3540-9940-699120D428A8")
+        langs = self._factory("Windows.Globalization.Language", "9B0252AC-0C27-44F8-B792-9793FB66C63E")
+        self.bmps = self._factory("Windows.Graphics.Imaging.SoftwareBitmap", "DF0385DB-672F-4A9D-806E-C2442F343E86")
+        self.bufs = self._factory("Windows.Security.Cryptography.CryptographicBuffer",
+                                  "320B7E22-3CB0-4CDF-8663-1D28910065EB")
+        language, self.engine = ctypes.c_void_p(), ctypes.c_void_p()
+        tag = self._hstr(lang)
+        self._ok(self._call(langs, 6, tag, ctypes.byref(language), types=(self.HSTRING, P)), "Language")
+        self.c.WindowsDeleteString(tag)
+        self._ok(self._call(statics, 9, language, ctypes.byref(self.engine), types=(ctypes.c_void_p, P)),
+                 "TryCreateFromLanguage")
+        for o in (language, statics, langs):
+            self._release(o)
+        self.ok = bool(self.engine.value)
+
+    def _ok(self, hr: int, what: str) -> None:
+        if hr < 0:
+            raise OSError(f"Windows 文字识别：{what} 失败 0x{hr & 0xFFFFFFFF:08X}")
+
+    def _call(self, obj, index: int, *args, types=()):
+        """调用 WinRT 对象虚函数表里的第 index 个方法（0~5 是 IUnknown 和 IInspectable 的）。"""
+        ct = self.ct
+        vtbl = ct.cast(obj, ct.POINTER(ct.POINTER(ct.c_void_p))).contents
+        return ct.WINFUNCTYPE(ct.c_long, ct.c_void_p, *types)(vtbl[index])(obj, *args)
+
+    def _release(self, obj) -> None:
+        if obj and getattr(obj, "value", obj):
+            self._call(obj, 2)
+
+    def _hstr(self, s: str):
+        h = self.HSTRING()
+        self._ok(self.c.WindowsCreateString(s, len(s), self.ct.byref(h)), "WindowsCreateString")
+        return h
+
+    def _factory(self, cls: str, iid: str):
+        out, name = self.ct.c_void_p(), self._hstr(cls)
+        self._ok(self.c.RoGetActivationFactory(name, self.guid(iid), self.ct.byref(out)), cls)
+        self.c.WindowsDeleteString(name)
+        return out
+
+    def read(self, width: int, height: int, bgra: bytes, timeout: float = 5) -> str:
+        """一块截图（BGRA 像素）里的文字。"""
+        ct, P = self.ct, self.ct.POINTER(self.ct.c_void_p)
+        buf, bmp, op, info, result = (ct.c_void_p() for _ in range(5))
+        text = self.HSTRING()
+        try:
+            data = (ct.c_ubyte * len(bgra)).from_buffer_copy(bgra)
+            self._ok(self._call(self.bufs, 9, len(bgra), data, ct.byref(buf),       # CreateFromByteArray
+                                types=(ct.c_uint32, ct.POINTER(ct.c_ubyte), P)), "CreateFromByteArray")
+            self._ok(self._call(self.bmps, 9, buf, 87, width, height, ct.byref(bmp),    # CreateCopyFromBuffer，87 = Bgra8
+                                types=(ct.c_void_p, ct.c_int, ct.c_int, ct.c_int, P)), "SoftwareBitmap")
+            self._ok(self._call(self.engine, 6, bmp, ct.byref(op), types=(ct.c_void_p, P)), "RecognizeAsync")
+            self._ok(self._call(op, 0, self.guid("00000036-0000-0000-C000-000000000046"), ct.byref(info),
+                                types=(ct.c_char_p, P)), "IAsyncInfo")
+            status, end = ct.c_int(), time.time() + timeout
+            while True:                                                     # 等识别做完（异步的）
+                self._ok(self._call(info, 7, ct.byref(status), types=(ct.POINTER(ct.c_int),)), "Status")
+                if status.value or time.time() > end:
+                    break
+                time.sleep(0.005)
+            if status.value != 1:
+                raise OSError(f"Windows 文字识别没做完（状态 {status.value}）")
+            self._ok(self._call(op, 8, ct.byref(result), types=(P,)), "GetResults")
+            self._ok(self._call(result, 8, ct.byref(text), types=(ct.POINTER(self.HSTRING),)), "Text")
+            n = ct.c_uint32()
+            p = self.c.WindowsGetStringRawBuffer(text, ct.byref(n))
+            return ct.wstring_at(p, n.value) if p else ""
+        finally:
+            if text.value:
+                self.c.WindowsDeleteString(text)
+            for o in (result, info, op, bmp, buf):
+                self._release(o)
 
 
 class Overlay:
@@ -2036,6 +2345,7 @@ class Overlay:
         self.demo = demo
         self.mode = None                    # "select"（选人阶段）/ "game"（游戏里）/ None（都不显示）
         self.labels: list[dict] = []
+        self.game_labels: list[dict] = []
         self.card: list | None = None
         self.card_on = False
         self.lock = threading.Lock()
@@ -2044,12 +2354,22 @@ class Overlay:
         self.card_s = 1.0                   # 数据卡的缩放比例（_tick 按客户端 / 游戏窗口的高度算）
         self._last = {}
         self._host = None                   # 客户端 / 游戏窗口在最前面时是它的位置
-        self._down = False
+        self._down: dict[str, bool] = {}    # 每个快捷键上一次是不是按着
+        self._hook = self._followed = None  # 窗口移动通知（_follow）
+        self._card_size_key, self._card_size_val = None, (0, 0)
+        self._follow_pid = 0
 
     def update(self, mode=None, labels=None, card=None) -> None:
         with self.lock:
             if (mode, labels, card) != (self.mode, self.labels, self.card):
                 self.mode, self.labels, self.card = mode, labels or [], card
+                self.dirty = True
+
+    def set_game_labels(self, labels: list[dict]) -> None:
+        """游戏里三选一卡片上方的胜率（坐标是游戏窗口里的像素）。"""
+        with self.lock:
+            if labels != self.game_labels:
+                self.game_labels = labels
                 self.dirty = True
 
     def toggle_card(self) -> None:
@@ -2103,6 +2423,9 @@ class Overlay:
             "IsIconic": (w.BOOL, [w.HWND]),
             "IsWindowVisible": (w.BOOL, [w.HWND]),
             "GetAsyncKeyState": (ctypes.c_short, [ctypes.c_int]),
+            "GetWindowThreadProcessId": (w.DWORD, [w.HWND, ctypes.POINTER(w.DWORD)]),
+            "SetWinEventHook": (w.HANDLE, [w.DWORD, w.DWORD, w.HMODULE, ctypes.c_void_p, w.DWORD, w.DWORD, w.DWORD]),
+            "UnhookWinEvent": (w.BOOL, [w.HANDLE]),
             "SetTimer": (ctypes.c_size_t, [w.HWND, ctypes.c_size_t, w.UINT, w.LPVOID]),
             "GetMessageW": (w.BOOL, [ctypes.POINTER(w.MSG), w.HWND, w.UINT, w.UINT]),
             "TranslateMessage": (w.BOOL, [ctypes.POINTER(w.MSG)]),
@@ -2157,6 +2480,10 @@ class Overlay:
             self.hwnd_card = self._window("ARAM card")
             self.u.SetTimer(self.hwnd_labels, 1, 150, None)                 # 1：位置和显示
             self.u.SetTimer(self.hwnd_labels, 2, 40, None)                  # 2：看快捷键有没有按下
+            # 窗口一移动 Windows 就通知（不用等下一次 150ms 的检查）：拖动客户端时胜率跟着走，不会拖影
+            self.WINEVENTPROC = self.ct.WINFUNCTYPE(None, self.w.HANDLE, self.w.DWORD, self.w.HWND, self.w.LONG,
+                                                    self.w.LONG, self.w.DWORD, self.w.DWORD)
+            self._evproc = self.WINEVENTPROC(self._on_move)                 # 留着引用，不然会被回收
             msg = self.w.MSG()
             while self.u.GetMessageW(msg, None, 0, 0) > 0:
                 self.u.TranslateMessage(msg)
@@ -2188,12 +2515,34 @@ class Overlay:
         hwnd = self.u.FindWindowW(cls, title)
         if not hwnd or self.u.IsIconic(hwnd) or not self.u.IsWindowVisible(hwnd):
             return None
+        self._follow(hwnd)
         fg = self.u.GetForegroundWindow()
         if not self.demo and self.u.GetAncestor(fg, 2) != hwnd:            # GA_ROOT：别的程序在前面就藏起来
             return None
         r = self.w.RECT()
         self.u.GetWindowRect(hwnd, r)
         return (r.left, r.top, r.right - r.left, r.bottom - r.top) if r.right > r.left else None
+
+    def _follow(self, hwnd) -> None:
+        """盯住这个窗口（客户端 / 游戏）所在的程序：它的窗口一移动就马上重新摆放（只听这一个程序的移动事件）。"""
+        if hwnd == self._followed or not getattr(self, "_evproc", None):
+            return
+        pid = self.w.DWORD()
+        self.u.GetWindowThreadProcessId(hwnd, self.ct.byref(pid))
+        if pid.value and pid.value != self._follow_pid:
+            if self._hook:
+                self.u.UnhookWinEvent(self._hook)
+            # EVENT_OBJECT_LOCATIONCHANGE，WINEVENT_OUTOFCONTEXT：回调在这个线程的消息循环里跑
+            self._hook = self.u.SetWinEventHook(0x800B, 0x800B, None, self._evproc, pid.value, 0, 0)
+            self._follow_pid = pid.value
+        self._followed = hwnd
+
+    def _on_move(self, _hook, _event, hwnd, id_object, _child, _thread, _time) -> None:
+        if id_object == 0 and hwnd and hwnd == self._followed:              # OBJID_WINDOW：窗口本身动了
+            try:
+                self._tick()
+            except Exception as e:
+                log(f"overlay 出错：{e!r}")
 
     def _place(self, hwnd, rect) -> None:
         if rect is None:
@@ -2206,17 +2555,28 @@ class Overlay:
         """快捷键：直接看键盘上这几个键是不是都按着（按下那一刻切换一次）。
         不用 RegisterHotKey：用它时选人能打开数据卡，进了游戏按了没反应、关不掉（2026-11-30 用户实测），
         应该是游戏用「原始输入」读键盘、屏蔽了别的程序注册的快捷键（RIDEV_NOHOTKEYS）。
-        只在客户端 / 游戏在最前面时才认。"""
-        down = all(self.u.GetAsyncKeyState(vk) & 0x8000 for vk in CARD_KEYS)
-        if down and not self._down and self._host:
-            self.toggle_card()
-            self._tick()
-        self._down = down
+        只在客户端 / 游戏在最前面时才认（在别的程序里按不算）。
+        all：显示 / 隐藏全部 overlay（overlay 关着时也要认，所以自己看客户端 / 游戏在不在最前面）；card：数据卡。"""
+        for kind in ("all", "card"):
+            vks = HOTKEYS.get(kind) or []
+            down = bool(vks) and all(self.u.GetAsyncKeyState(vk) & 0x8000 for vk in vks)
+            if down and not self._down.get(kind):
+                if kind == "all" and (self._host or self._rect("RCLIENT", "League of Legends")
+                                      or self._rect("RiotWindowClass", "League of Legends (TM) Client")):
+                    set_overlay_on(not OVERLAY_ON["on"])
+                    self.dirty = True
+                    self._tick()
+                elif kind == "card" and self._host:
+                    self.toggle_card()
+                    self._tick()
+            self._down[kind] = down
 
     def _tick(self) -> None:
         with self.lock:
             mode, card_on, dirty = self.mode, self.card_on, self.dirty
             self.dirty = False
+        if not OVERLAY_ON["on"]:                    # 关掉了（托盘或快捷键）：马上全部藏起来
+            mode = None
         if mode is None and card_on:                # 离开选人 / 游戏就收起，下次选人从收起的状态开始
             with self.lock:
                 self.card_on = card_on = False
@@ -2230,16 +2590,30 @@ class Overlay:
         if card_on and host and self.card:
             left, top, width, height = host
             self.card_s = max(0.8, height / (720 if client else 1080))     # 客户端按 720 高、游戏按 1080 高缩放
-            cw, ch = self._card_size(self.card_s)
+            key = (self.card, self.card_s)                             # 量字很慢：内容和大小没变就用上次量的
+            if self._card_size_key != key:
+                self._card_size_key, self._card_size_val = key, self._card_size(self.card_s)
+            cw, ch = self._card_size_val
             card_rect = (left + width - cw - round(width * 0.015), top + round(height * (0.14 if client else 0.16)),
                          cw, ch)
-        state = {"labels": client, "card": card_rect}
-        if state != self._last or dirty:
-            self._place(self.hwnd_labels, client)
-            self._place(self.hwnd_card, card_rect)
-            for h in (self.hwnd_labels, self.hwnd_card):
+        with self.lock:
+            labels_rect = client or (game if self.game_labels else None)
+        state = {"labels": labels_rect, "card": card_rect}
+        if state == self._last and not dirty:
+            return
+        pairs = ((self.hwnd_labels, labels_rect, self._last.get("labels")),
+                 (self.hwnd_card, card_rect, self._last.get("card")))
+        if not dirty and self._last and all((new is None) == (old is None) and (new is None or new[2:] == old[2:])
+                                            for _h, new, old in pairs):
+            # 只是位置变了（拖动客户端窗口）：把画好的那层整个挪过去，不重画——拖动时才跟得上
+            for h, new, _old in pairs:
+                if new:
+                    self.u.SetWindowPos(h, None, new[0], new[1], 0, 0, 0x1 | 0x4 | 0x10)   # NOSIZE | NOZORDER | NOACTIVATE
+        else:
+            for h, new, _old in pairs:
+                self._place(h, new)
                 self.u.InvalidateRect(h, None, True)
-            self._last = state
+        self._last = state
 
     # -------- 画
     def _font(self, px: int, bold: bool = False):
@@ -2295,9 +2669,13 @@ class Overlay:
             self.g.DeleteObject(key)
             self.g.SetBkMode(mem, 1)                                        # TRANSPARENT
             with self.lock:
-                labels, card = list(self.labels), self.card
+                labels, card, mode = list(self.labels), self.card, self.mode
+                game_labels = list(self.game_labels)
             if hwnd == self.hwnd_labels:
-                self._paint_labels(mem, cx / 1280, labels)
+                if mode == "game":
+                    self._paint_labels(mem, 1.0, game_labels)              # 游戏里的坐标已经是窗口像素
+                else:
+                    self._paint_labels(mem, cx / 1280, labels)             # 选人界面按 1280×720 量的
             elif card:
                 self._paint_card(mem, cx, cy, card)
             self.g.BitBlt(hdc, 0, 0, cx, cy, mem, 0, 0, 0x00CC0020)         # SRCCOPY
@@ -2307,21 +2685,26 @@ class Overlay:
         self.u.EndPaint(hwnd, ps)
 
     def _paint_labels(self, dc, s: float, labels: list) -> None:
-        font = self._font(round(12 * s), bold=True)
-        small = self._font(round(11 * s), bold=True)                       # roll 池格子里的用小一号
-        old = self.g.SelectObject(dc, font)
+        fonts: dict[int, object] = {}
+        old = None
         for lab in labels:
-            self.g.SelectObject(dc, small if lab["align"] == "center" else font)
+            # 字号：roll 池格子里的 11、队友名字下面的 12（都按 1280×720）；三选一的自己带 size
+            px = lab.get("size") or round((11 if lab["align"] == "center" else 12) * s)
+            if px not in fonts:
+                fonts[px] = self._font(px, bold=True)
+            prev = self.g.SelectObject(dc, fonts[px])
+            old = old or prev
             tw, th = self._measure(dc, lab["text"])
-            padx, pady = round((3 if lab["align"] == "center" else 5) * s), 0
+            padx, pady = round(px * (0.3 if lab["align"] == "center" else 0.45)), 0
             bw, bh = tw + 2 * padx, th + 2 * pady
             x = round(lab["x"] * s) - (bw // 2 if lab["align"] == "center" else 0)
             y = round(lab["y"] * s)
-            self._box(dc, x, y, bw, bh, round(6 * s))
+            self._box(dc, x, y, bw, bh, round(px / 2))
             self._text(dc, x + padx, y + pady, lab["text"], lab["color"])
-        self.g.SelectObject(dc, old)
-        self.g.DeleteObject(font)
-        self.g.DeleteObject(small)
+        if old:
+            self.g.SelectObject(dc, old)
+        for f in fonts.values():
+            self.g.DeleteObject(f)
 
     def _paint_card(self, dc, width: int, height: int, card: list) -> None:
         s = self.card_s
@@ -2345,6 +2728,7 @@ class Overlay:
 def overlay_feeder(stats: Stats, overlay: Overlay, stop) -> None:
     """每秒看一次客户端：选人阶段（有 roll 池的模式）写头像胜率，游戏里只留数据卡；别的时候都藏起来。"""
     mine = 0                                    # 选人时用的英雄：进游戏以后数据卡还显示它
+    last_err, last_conn = "", None
     while not stop.is_set():
         conn = CLIENT.get("conn")
         if not OVERLAY_ON["on"] or not conn:
@@ -2353,6 +2737,9 @@ def overlay_feeder(stats: Stats, overlay: Overlay, stop) -> None:
             continue
         try:
             lcu = Lcu(*conn)
+            if conn != last_conn:                       # 客户端（重新）启动：按它的语言决定 overlay 用中文还是英文
+                stats.lang = stats_lang(lcu.get("/riotclient/region-locale").get("locale"))
+                last_conn = conn
             phase = lcu.get("/lol-gameflow/v1/gameflow-phase")
             if phase == "ChampSelect":
                 session = lcu.get("/lol-champ-select/v1/session")
@@ -2365,13 +2752,27 @@ def overlay_feeder(stats: Stats, overlay: Overlay, stop) -> None:
                     overlay.update(None)
                 stop.wait(1)
                 continue
+            if phase == "InProgress" and GAME["id"] is None:   # 刚进游戏：记下这局的 ID、是不是 Mayhem、用的英雄
+                stats.refresh()                                 # 助手开打以后才启动时，选人那里没加载过数据
+                data = (lcu.get("/lol-gameflow/v1/session") or {}).get("gameData") or {}
+                queue = data.get("queue") or {}
+                if not mine:                                    # 助手是开打以后才启动的（没看到选人）
+                    me = lcu.get("/lol-summoner/v1/current-summoner").get("puuid")
+                    mine = next((p.get("championId") or 0 for p in data.get("playerChampionSelections") or []
+                                 if p.get("puuid") == me), 0)
+                GAME.update(id=data.get("gameId") or -1, champ=mine,
+                            mayhem=queue.get("id") == 2400 or queue.get("gameMode") == "KIWI")
             if phase == "InProgress" and mine:
-                overlay.update("game", [], champion_card(stats, mine) if stats.ready() else None)
+                overlay.update("game", [], champion_card(stats, mine, GAME["picked"]) if stats.ready() else None)
             else:
                 overlay.update(None)
                 if phase not in ("InProgress", "WaitingForStats", "PreEndOfGame", "EndOfGame"):
                     mine = 0
-        except Exception:
+                    GAME.update(id=None, champ=0, mayhem=False)
+        except Exception as e:
+            if repr(e) != last_err:                            # 同样的错只记一次（客户端重启时每 2 秒都会出错）
+                log(f"overlay 读客户端出错：{e!r}")
+            last_err = repr(e)
             overlay.update(None)
         stop.wait(2)
 
@@ -2379,14 +2780,242 @@ def overlay_feeder(stats: Stats, overlay: Overlay, stop) -> None:
 OVERLAY_ON = {"on": True}
 
 
+def set_overlay_on(on: bool) -> None:
+    """显示 / 隐藏全部 overlay（托盘开关和快捷键都走这里），记进 helper_config.json。"""
+    OVERLAY_ON["on"] = on
+    save_config_value("overlay", on)
+    log(f"英雄胜率 overlay：{'显示' if on else '隐藏'}")
+# 这局游戏：overlay_feeder 写，augment_watcher 读。picked 是这局已经拿到的海克斯（按顺序）
+GAME: dict = {"id": None, "champ": 0, "mayhem": False, "picked": []}
+
+# Mayhem 三选一界面的位置（2026-12-01 按 1920×1080 无边框截图量的）：卡片高度跟着窗口高度缩放、横向居中
+AUG_CARD_CX = (593, 960, 1328)          # 三张卡片的中心 x
+AUG_CARD_HALF, AUG_CARD_Y = 158, (195, 718)
+AUG_NAME_HALF, AUG_NAME_Y = 160, (422, 466)     # 卡片上的海克斯名字
+AUG_OCR_SECONDS = 0.6
+AUG_CLOSED_MISSES = 4                   # 连续这么多次（约 2.4 秒）读不到名字才算面板关了：卡片闪光、动画会让偶尔读不出来
+AUG_PICK_SECONDS = 6                    # 点了卡片以后这么久之内面板关了，才算拿了那张
+
+
+def augment_layout(width: int, height: int) -> list[dict]:
+    """游戏窗口里三张卡片的位置（相对窗口左上角）：[{"cx", "card": (x0, y0, x1, y1), "name": (…)}]。"""
+    k = height / 1080
+    out = []
+    for base in AUG_CARD_CX:
+        cx = round(width / 2 + (base - 960) * k)
+        out.append({"cx": cx, "k": k,
+                    "card": (cx - round(AUG_CARD_HALF * k), round(AUG_CARD_Y[0] * k),
+                             cx + round(AUG_CARD_HALF * k), round(AUG_CARD_Y[1] * k)),
+                    "name": (cx - round(AUG_NAME_HALF * k), round(AUG_NAME_Y[0] * k),
+                             cx + round(AUG_NAME_HALF * k), round(AUG_NAME_Y[1] * k))})
+    return out
+
+
+def augment_labels(choices: list[dict], layout: list[dict], lang: str = "zh-CN") -> list[dict]:
+    """三张卡片上方写的胜率（坐标是游戏窗口里的像素）。三个里最高的标金色；有组合胜率的另起一行。"""
+    def score(c):
+        return c["combo"] if c.get("combo") is not None else (c.get("wr") or 0)
+    shown = [i for i, c in enumerate(choices) if c]
+    best = max(shown, key=lambda i: score(choices[i])) if len(shown) > 1 else None
+    labels = []
+    for i, (c, place) in enumerate(zip(choices, layout)):
+        if not c:                                           # 这张没认出来：不写
+            continue
+        k, top = place["k"], place["card"][1]
+        if c["global"]:
+            text = overlay_text(lang, "aug_global", pct(c["wr"]))
+        elif c.get("delta") is not None:
+            text = overlay_text(lang, "aug_wr_gain", pct(c["wr"]), f"{c['delta'] * 100:+.1f}%")
+        else:
+            text = overlay_text(lang, "aug_wr", pct(c["wr"]))
+        rows = [(text, "gold" if i == best and c.get("combo") is None else wr_color(c["wr"]))]
+        if c.get("combo") is not None:
+            rows.append((overlay_text(lang, "combo", pct(c["combo"])), "gold" if i == best else wr_color(c["combo"])))
+        for j, (t, color) in enumerate(rows):
+            labels.append({"x": place["cx"], "y": top - round((14 + 30 * (len(rows) - j)) * k), "text": t,
+                           "color": color, "align": "center", "size": round(20 * k)})
+    return labels
+
+
+def merge_offer(offered: list | None, found: dict[int, int], texts: dict[int, str]) -> list | None:
+    """这一圈读到的三张卡片 → 现在的三选一（三个海克斯 ID，认不出的是 None）；面板没开就是 None。
+    面板之前没开时要认出至少两张才算打开；开着时只要还认得出一张就算还开着（偶尔读错一张不会让胜率消失）。
+    每张：认出来就用新的；那里没字（被记分板挡住、鼠标移上去）就留着之前的；有字但认不出就当不知道。"""
+    if not found or not (offered or len(found) >= 2):
+        return None
+    return [found.get(i, offered[i] if offered and len(texts.get(i, "")) < 2 else None) for i in range(3)]
+
+
+class Screen:
+    """截游戏窗口里的一块、看鼠标左键：只用 ctypes 调 Windows（游戏要开「无边框」或「窗口」模式才截得到）。"""
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes as w
+        self.ct, self.w = ctypes, w
+        u, g = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32")
+        self.u, self.g = u, g
+        H = w.HANDLE
+        for lib, name, res, args in [
+                (u, "GetDC", w.HDC, [w.HWND]), (u, "ReleaseDC", ctypes.c_int, [w.HWND, w.HDC]),
+                (g, "CreateCompatibleDC", w.HDC, [w.HDC]), (g, "CreateCompatibleBitmap", H, [w.HDC, ctypes.c_int, ctypes.c_int]),
+                (g, "SelectObject", H, [w.HDC, H]), (g, "DeleteObject", w.BOOL, [H]), (g, "DeleteDC", w.BOOL, [w.HDC]),
+                (g, "BitBlt", w.BOOL, [w.HDC] + [ctypes.c_int] * 4 + [w.HDC, ctypes.c_int, ctypes.c_int, w.DWORD]),
+                (g, "GetDIBits", ctypes.c_int, [w.HDC, H, w.UINT, w.UINT, ctypes.c_void_p, ctypes.c_void_p, w.UINT]),
+                (u, "FindWindowW", w.HWND, [w.LPCWSTR, w.LPCWSTR]), (u, "GetForegroundWindow", w.HWND, []),
+                (u, "GetAncestor", w.HWND, [w.HWND, w.UINT]), (u, "IsIconic", w.BOOL, [w.HWND]),
+                (u, "GetWindowRect", w.BOOL, [w.HWND, ctypes.POINTER(w.RECT)]),
+                (u, "GetAsyncKeyState", ctypes.c_short, [ctypes.c_int]),
+                (u, "GetCursorPos", w.BOOL, [ctypes.POINTER(w.POINT)])]:
+            f = getattr(lib, name)
+            f.restype, f.argtypes = res, args
+
+    def game_rect(self):
+        """游戏窗口在最前面时返回 (左, 上, 宽, 高)。"""
+        hwnd = self.u.FindWindowW("RiotWindowClass", "League of Legends (TM) Client")
+        if not hwnd or self.u.IsIconic(hwnd) or self.u.GetAncestor(self.u.GetForegroundWindow(), 2) != hwnd:
+            return None
+        r = self.w.RECT()
+        self.u.GetWindowRect(hwnd, r)
+        return (r.left, r.top, r.right - r.left, r.bottom - r.top) if r.right > r.left else None
+
+    def grab(self, x: int, y: int, cx: int, cy: int) -> bytes:
+        """屏幕上一块（屏幕坐标）的 BGRA 像素。"""
+        import struct
+        sdc = self.u.GetDC(None)
+        mdc = self.g.CreateCompatibleDC(sdc)
+        bmp = self.g.CreateCompatibleBitmap(sdc, cx, cy)
+        old = self.g.SelectObject(mdc, bmp)
+        try:
+            self.g.BitBlt(mdc, 0, 0, cx, cy, sdc, x, y, 0x00CC0020 | 0x40000000)     # SRCCOPY | CAPTUREBLT
+            info = self.ct.create_string_buffer(struct.pack("<IiiHHIIiiII", 40, cx, -cy, 1, 32, 0, 0, 0, 0, 0, 0), 52)
+            buf = self.ct.create_string_buffer(cx * cy * 4)
+            self.g.GetDIBits(mdc, bmp, 0, cy, buf, info, 0)
+            return buf.raw
+        finally:
+            self.g.SelectObject(mdc, old)
+            self.g.DeleteObject(bmp)
+            self.g.DeleteDC(mdc)
+            self.u.ReleaseDC(None, sdc)
+
+    def left_down(self) -> bool:
+        return bool(self.u.GetAsyncKeyState(0x01) & 0x8000)
+
+    def cursor(self) -> tuple[int, int]:
+        p = self.w.POINT()
+        self.u.GetCursorPos(p)
+        return p.x, p.y
+
+
+def ocr_language(locale: str) -> str:
+    """客户端语言（zh_CN、en_US、ko_KR…）→ Windows 文字识别的语言标签。"""
+    return {"zh_CN": "zh-Hans-CN", "zh_TW": "zh-Hant-TW"}.get(locale, (locale or "en_US").replace("_", "-"))
+
+
+def augment_watcher(stats: Stats, overlay: Overlay, stop) -> None:
+    """Mayhem 游戏里：每 0.6 秒读一次三张卡片上的名字（Windows 文字识别），认出来就在卡片上方写胜率；
+    记下面板开着时点了哪张卡片，面板关掉就当拿了那张（游戏接口里查不到已经拿了哪些海克斯）。
+    点重随、或者用蓝色按钮收起面板，都不算拿。"""
+    screen = ocr = None
+    names: dict[int, str] = {}
+    ready_for = None                                           # 准备文字识别时用的是哪个客户端（换语言要重启客户端）
+    game_id, offered, misses, click, last_ocr, was_down, logged = None, None, 0, None, 0.0, False, None
+    unknown: set[str] = set()                                  # 认不出的名字（每个只记一次日志）
+    while not stop.wait(0.05):
+        if GAME["id"] != game_id:                              # 新的一局（或者游戏结束）：从头记
+            game_id, offered, click = GAME["id"], None, None
+            GAME["picked"] = []
+            overlay.set_game_labels([])
+        if not (game_id and GAME["mayhem"] and GAME["champ"] and OVERLAY_ON["on"]):
+            stop.wait(1)
+            continue
+        try:
+            if ready_for != CLIENT["conn"]:
+                ocr = None
+            if ocr is None:                                    # 第一次进 Mayhem 时准备：文字识别 + 客户端语言的海克斯名字
+                ready_for = CLIENT["conn"]
+                screen = Screen()
+                lcu = Lcu(*CLIENT["conn"])
+                lang = ocr_language(lcu.get("/riotclient/region-locale").get("locale"))
+                ocr = WinOcr(lang)
+                if not ocr.ok:
+                    ocr = WinOcr("en-US")
+                    log(f"这台电脑没装「{lang}」的文字识别，三选一胜率用不了（要在 Windows 设置里加这种语言）")
+                stats.refresh()
+                wanted = set(stats.names.get("zh-CN", {}).get("augments", {}))
+                names = {a["id"]: a.get("nameTRA") for a in lcu.get("/lol-game-data/assets/v1/cherry-augments.json")
+                         if str(a["id"]) in wanted and a.get("nameTRA")}
+                if not names:                                  # 数据还没下载好：下一圈再准备
+                    ocr = None
+                    stop.wait(5)
+                    continue
+                log(f"三选一识别已就绪（{lang}，{len(names)} 个海克斯）")
+            rect = screen.game_rect()
+            if not rect:
+                continue
+            layout = augment_layout(rect[2], rect[3])
+            down = screen.left_down()
+            if offered and down and not was_down:              # 面板开着时点了一下：记下点在哪张卡片上
+                mx, my = screen.cursor()
+                hit = [i for i, p in enumerate(layout)
+                       if p["card"][0] <= mx - rect[0] <= p["card"][2] and p["card"][1] <= my - rect[1] <= p["card"][3]]
+                click = (time.monotonic(), hit[0]) if hit else None
+            was_down = down
+            if time.monotonic() - last_ocr < AUG_OCR_SECONDS:
+                continue
+            last_ocr = time.monotonic()
+            found, texts = {}, {}
+            for i in (1, 0, 2):
+                x0, y0, x1, y1 = layout[i]["name"]
+                text = re.sub(r"\s+", "", ocr.read(x1 - x0, y1 - y0,
+                                                    screen.grab(rect[0] + x0, rect[1] + y0, x1 - x0, y1 - y0)))
+                texts[i] = text
+                aid = identify_augment(text, names)[0]
+                if aid is not None:
+                    found[i] = aid
+                if i == 1 and not offered and len(text) < 2:     # 没开面板时中间那里一般没字：不读另外两张（省电）
+                    break
+            if offered or found:                               # 面板开着时有字但认不出：记一次，方便查是哪个海克斯
+                for i, text in texts.items():                  # （没开面板时读到的是游戏画面上的等级、名字，不记）
+                    if i not in found and len(text) >= 2 and text not in unknown:
+                        unknown.add(text)
+                        scored = augment_scores(text, names)
+                        log(f"三选一没认出：「{text}」"
+                            + (f"（最像「{names[scored[0][1]]}」{scored[0][0]:.2f}）" if scored else ""))
+            now = merge_offer(offered, found, texts)
+            if now is not None:
+                misses = 0
+                if now != offered:                             # 新出的三选一（或者重随了某张、收起后又打开）
+                    offered = now
+                    picked, stage = GAME["picked"], len(GAME["picked"]) + 1
+                    choices = [augment_choice(stats, GAME["champ"], a, picked, stage) if a else None for a in offered]
+                    overlay.set_game_labels(augment_labels(choices, layout, stats.lang))
+                    if (now, stage) != logged:                 # 同一组只记一次
+                        log("三选一：" + "、".join(names.get(a, "？") if a else "？" for a in offered) + f"（第 {stage} 个）")
+                        logged = (now, stage)
+            elif offered:
+                misses += 1
+                if misses >= AUG_CLOSED_MISSES:                # 面板关了：刚才点过某张卡片就算拿了它
+                    if click and time.monotonic() - click[0] < AUG_PICK_SECONDS and offered[click[1]]:
+                        GAME["picked"] = GAME["picked"] + [offered[click[1]]]
+                        log(f"拿了海克斯：{names.get(offered[click[1]])}")
+                    offered, click = None, None
+                    overlay.set_game_labels([])
+        except Exception as e:
+            log(f"三选一识别出错：{e!r}")
+            stop.wait(5)
+
+
 def start_overlay(stop) -> Overlay | None:
     if sys.platform != "win32":
         return None
     import threading
     OVERLAY_ON["on"] = load_config().get("overlay", True)
+    load_hotkeys()
     overlay, stats = Overlay(), Stats()
     overlay.start()
     threading.Thread(target=overlay_feeder, args=(stats, overlay, stop), daemon=True).start()
+    threading.Thread(target=augment_watcher, args=(stats, overlay, stop), daemon=True).start()
     return overlay
 
 
@@ -2555,9 +3184,25 @@ def run_tray(args) -> None:
         return MenuItem(name, toggle, checked=lambda: key in SEND_MODES)
 
     def toggle_overlay():
-        OVERLAY_ON["on"] = not OVERLAY_ON["on"]
-        save_config_value("overlay", OVERLAY_ON["on"])
-        log(f"英雄胜率显示：{'开' if OVERLAY_ON['on'] else '关'}")
+        set_overlay_on(not OVERLAY_ON["on"])
+
+    def change_hotkey(kind: str, what: str):
+        """「改快捷键」：等用户按下新的组合键，能用就存起来、马上生效。"""
+        def run():
+            tray.notify(f"请在 6 秒内按下「{what}」的新快捷键，按 Esc 取消。", "改快捷键")
+            vks = record_hotkey()
+            if not vks:
+                tray.notify(f"没改，还是 {hotkey_name(HOTKEYS[kind])}。", "改快捷键")
+                return
+            problem = check_hotkey(vks, kind)
+            if problem:
+                tray.notify(f"{problem}。没改，还是 {hotkey_name(HOTKEYS[kind])}。", "改快捷键")
+                return
+            HOTKEYS[kind] = vks
+            save_config_value("hotkeys", HOTKEYS)
+            log(f"快捷键「{what}」改成 {hotkey_name(vks)}")
+            tray.notify(f"「{what}」改成了 {hotkey_name(vks)}。", "改快捷键")
+        return in_thread(run)
 
     tray = Tray(APP_NAME, [
         MenuItem(lambda: STATUS["text"], enabled=False),
@@ -2573,8 +3218,15 @@ def run_tray(args) -> None:
         MenuItem("绑定 Discord（获取绑定码）", in_thread(bind_dialog)),
         MenuItem("发送哪些对局", submenu=[mode_item(k, n) for k, n, _q in SEND_MODE_TABLE]),
         MenuItem("英雄胜率显示", submenu=[
-            MenuItem("大乱斗选人时显示胜率", toggle_overlay, checked=lambda: OVERLAY_ON["on"]),
-            MenuItem(f"{CARD_HOTKEY}：显示 / 收起英雄数据卡", enabled=False),
+            MenuItem(lambda: f"显示 overlay（选人胜率、三选一、数据卡）   {hotkey_name(HOTKEYS['all'])}",
+                     toggle_overlay, checked=lambda: OVERLAY_ON["on"]),
+            MenuItem(lambda: f"英雄数据卡：{hotkey_name(HOTKEYS['card'])}", enabled=False),
+            None,
+            MenuItem(lambda: f"改快捷键：显示 / 隐藏全部（现在是 {hotkey_name(HOTKEYS['all'])}）",
+                     change_hotkey("all", "显示 / 隐藏全部 overlay")),
+            MenuItem(lambda: f"改快捷键：英雄数据卡（现在是 {hotkey_name(HOTKEYS['card'])}）",
+                     change_hotkey("card", "英雄数据卡")),
+            None,
             MenuItem("英雄和海克斯数据来自 aramkit.cn", enabled=False)]),
         MenuItem("打开日志", open_log),
         MenuItem("开机自动启动", lambda: set_autostart(not autostart_enabled()),
