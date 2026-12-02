@@ -64,7 +64,7 @@ COMMON_DIRS = [r"C:\Riot Games\League of Legends", r"D:\Riot Games\League of Leg
 
 APP_NAME = "对战助手（ARAM群专用）"
 # 版本号：每次发新版（scripts/publish_helper.py）前加一，格式 年.月.日.第几版
-HELPER_VERSION = "2026.12.1.2"
+HELPER_VERSION = "2026.12.1.3"
 # 去哪里看有没有新版本（helper_config.json 里的 update_url 可以换掉它）
 DEFAULT_UPDATE_URL = "https://github.com/KirinFeng/aram-helper/releases/latest/download/latest.json"
 LOG_FILE = HERE / "对战助手.log"
@@ -2798,6 +2798,25 @@ GAME: dict = {"id": None, "champ": 0, "mayhem": False, "picked": []}
 AUG_CARD_CX = (593, 960, 1328)          # 三张卡片的中心 x
 AUG_CARD_HALF, AUG_CARD_Y = 158, (195, 718)
 AUG_NAME_HALF, AUG_NAME_Y = 160, (422, 466)     # 卡片上的海克斯名字
+AUG_TAG_HALF, AUG_TAG_Y = 120, (458, 484)       # 名字下面那一行小字：海克斯是「伤害」「功能」…，属性锻造器写「属性锻造器」
+# 属性锻造器（护甲碎片、力量碎片…）也是三张卡，但不是海克斯：不标胜率。小字常读不全（「属性锻」「属性造器」），
+# 所以「锻造」「属性」有一个就算；海克斯的小字是「伤害」「功能」「速度」「任务线」之类
+ANVIL_WORDS = ("锻造", "属性", "anvil")
+
+
+def is_anvil(tag_text: str) -> bool:
+    clean = re.sub(r"\s+", "", tag_text or "").lower()
+    return any(w in clean for w in ANVIL_WORDS)
+
+
+def upscale(px: bytes, width: int, height: int, k: int = 3) -> bytes:
+    """BGRA 像素放大 k 倍（每个点变成 k×k）：名字下面那行小字只有十来个像素高，不放大 OCR 读不出来。"""
+    stride, out = width * 4, []
+    for y in range(height):
+        row = px[y * stride:(y + 1) * stride]
+        wide = b"".join(row[x:x + 4] * k for x in range(0, stride, 4))
+        out.append(wide * k)
+    return b"".join(out)
 AUG_OCR_SECONDS = 0.6
 AUG_CLOSED_MISSES = 4                   # 连续这么多次（约 2.4 秒）读不到名字才算面板关了：卡片闪光、动画会让偶尔读不出来
 AUG_PICK_SECONDS = 6                    # 点了卡片以后这么久之内面板关了，才算拿了那张
@@ -2813,7 +2832,9 @@ def augment_layout(width: int, height: int) -> list[dict]:
                     "card": (cx - round(AUG_CARD_HALF * k), round(AUG_CARD_Y[0] * k),
                              cx + round(AUG_CARD_HALF * k), round(AUG_CARD_Y[1] * k)),
                     "name": (cx - round(AUG_NAME_HALF * k), round(AUG_NAME_Y[0] * k),
-                             cx + round(AUG_NAME_HALF * k), round(AUG_NAME_Y[1] * k))})
+                             cx + round(AUG_NAME_HALF * k), round(AUG_NAME_Y[1] * k)),
+                    "tag": (cx - round(AUG_TAG_HALF * k), round(AUG_TAG_Y[0] * k),
+                            cx + round(AUG_TAG_HALF * k), round(AUG_TAG_Y[1] * k))})
     return out
 
 
@@ -2927,6 +2948,7 @@ def augment_watcher(stats: Stats, overlay: Overlay, stop) -> None:
     ready_for = None                                           # 准备文字识别时用的是哪个客户端（换语言要重启客户端）
     game_id, offered, misses, click, last_ocr, was_down, logged = None, None, 0, None, 0.0, False, None
     unknown: set[str] = set()                                  # 认不出的名字（每个只记一次日志）
+    anvil = False                                              # 现在开着的是属性锻造器（不是海克斯三选一）
     while not stop.wait(0.05):
         if GAME["id"] != game_id:                              # 新的一局（或者游戏结束）：从头记
             game_id, offered, click = GAME["id"], None, None
@@ -2992,17 +3014,31 @@ def augment_watcher(stats: Stats, overlay: Overlay, stop) -> None:
             if now is not None:
                 misses = 0
                 if now != offered:                             # 新出的三选一（或者重随了某张、收起后又打开）
+                    if offered is None:                        # 刚打开：看一眼名字下面的小字，是不是属性锻造器
+                        anvil = False
+                        for i in range(3):
+                            x0, y0, x1, y1 = layout[i]["tag"]
+                            px = screen.grab(rect[0] + x0, rect[1] + y0, x1 - x0, y1 - y0)
+                            if is_anvil(ocr.read((x1 - x0) * 3, (y1 - y0) * 3, upscale(px, x1 - x0, y1 - y0))):
+                                anvil = True
+                                break
                     offered = now
                     picked, stage = GAME["picked"], len(GAME["picked"]) + 1
-                    choices = [augment_choice(stats, GAME["champ"], a, picked, stage) if a else None for a in offered]
-                    overlay.set_game_labels(augment_labels(choices, layout, stats.lang))
+                    if anvil:                                  # 属性锻造器：名字碰巧像某个海克斯，别标胜率
+                        overlay.set_game_labels([])
+                    else:
+                        choices = [augment_choice(stats, GAME["champ"], a, picked, stage) if a else None
+                                   for a in offered]
+                        overlay.set_game_labels(augment_labels(choices, layout, stats.lang))
                     if (now, stage) != logged:                 # 同一组只记一次
-                        log("三选一：" + "、".join(names.get(a, "？") if a else "？" for a in offered) + f"（第 {stage} 个）")
+                        log(("属性锻造器（不标胜率）：" if anvil else "三选一：")
+                            + "、".join(names.get(a, "？") if a else "？" for a in offered)
+                            + ("" if anvil else f"（第 {stage} 个）"))
                         logged = (now, stage)
             elif offered:
                 misses += 1
                 if misses >= AUG_CLOSED_MISSES:                # 面板关了：刚才点过某张卡片就算拿了它
-                    if click and time.monotonic() - click[0] < AUG_PICK_SECONDS and offered[click[1]]:
+                    if click and time.monotonic() - click[0] < AUG_PICK_SECONDS and offered[click[1]] and not anvil:
                         GAME["picked"] = GAME["picked"] + [offered[click[1]]]
                         log(f"拿了海克斯：{names.get(offered[click[1]])}")
                     offered, click = None, None
