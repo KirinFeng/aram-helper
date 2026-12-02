@@ -64,7 +64,7 @@ COMMON_DIRS = [r"C:\Riot Games\League of Legends", r"D:\Riot Games\League of Leg
 
 APP_NAME = "对战助手（ARAM群专用）"
 # 版本号：每次发新版（scripts/publish_helper.py）前加一，格式 年.月.日.第几版
-HELPER_VERSION = "2026.12.1.1"
+HELPER_VERSION = "2026.12.1.2"
 # 去哪里看有没有新版本（helper_config.json 里的 update_url 可以换掉它）
 DEFAULT_UPDATE_URL = "https://github.com/KirinFeng/aram-helper/releases/latest/download/latest.json"
 LOG_FILE = HERE / "对战助手.log"
@@ -2223,7 +2223,13 @@ def identify_augment(text: str, names: dict[int, str]) -> tuple[int | None, floa
         return None, 0.0
     best, best_id = scored[0]
     second = scored[1][0] if len(scored) > 1 else 0.0
-    return (best_id, best) if best >= 0.8 and best - second >= 0.1 else (None, best)
+    if best >= 0.8 and best - second >= 0.1:
+        return best_id, best
+    # OCR 常常错一个字（「魔法飞弹」读成「魔法飞禅」只有 0.75，2026-12-01 实测）：
+    # 读到至少 2 个字、最像的明显比第二像的像（高出 0.25），也算认出来
+    if best >= 0.6 and best - second >= 0.25 and len(re.sub(r"\s+", "", text or "")) >= 2:
+        return best_id, best
+    return None, best
 
 
 def augment_scores(text: str, names: dict[int, str]) -> list[tuple[float, int]]:
