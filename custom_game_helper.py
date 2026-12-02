@@ -64,7 +64,7 @@ COMMON_DIRS = [r"C:\Riot Games\League of Legends", r"D:\Riot Games\League of Leg
 
 APP_NAME = "对战助手（ARAM群专用）"
 # 版本号：每次发新版（scripts/publish_helper.py）前加一，格式 年.月.日.第几版
-HELPER_VERSION = "2026.12.2.3"
+HELPER_VERSION = "2026.12.2.4"
 # 去哪里看有没有新版本（helper_config.json 里的 update_url 可以换掉它）
 DEFAULT_UPDATE_URL = "https://github.com/KirinFeng/aram-helper/releases/latest/download/latest.json"
 LOG_FILE = HERE / "对战助手.log"
@@ -327,6 +327,33 @@ def webhook_body(bot_id: str, payload: dict) -> tuple[bytes, str]:
     tail = f"{crlf}--{b}--{crlf}"
     body = head.encode() + json.dumps(payload, ensure_ascii=False).encode() + tail.encode()
     return body, f"multipart/form-data; boundary={b}"
+
+
+# ---------------------------------------------------------------- 签名（防伪造，2026-12-02）
+# 第一次运行时生成一个随机暗号（helper_config.json 的 helper_key），绑定时随绑定码交给小魄罗；
+# 之后每发一局都用它对数据算 HMAC 签名，小魄罗核对签名就知道是谁发的、有没有被伪造。
+# 算法必须和 bot 的 aram/helper_auth.py 一模一样：改的时候两边一起改。
+def helper_secret() -> str:
+    import secrets
+    key = load_config().get("helper_key")
+    if not (isinstance(key, str) and len(key) >= 32):
+        key = secrets.token_hex(32)
+        save_config_value("helper_key", key)
+    return key
+
+
+def canonical(obj) -> bytes:
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def sign_payload(payload: dict, secret: str | None = None) -> dict:
+    """在要发的数据里加上 "auth"：{"id": 助手编号, "sig": 对其余内容的 HMAC-SHA256}。"""
+    import hashlib
+    import hmac
+    secret = secret or helper_secret()
+    body = {k: v for k, v in payload.items() if k != "auth"}
+    sig = hmac.new(secret.encode("utf-8"), canonical(body), hashlib.sha256).hexdigest()
+    return {**body, "auth": {"id": hashlib.sha256(secret.encode("utf-8")).hexdigest()[:16], "sig": sig}}
 
 
 def post_webhook(webhook_url: str, bot_id: str, payload: dict) -> dict:
@@ -708,7 +735,8 @@ def bind_payload(lcu: Lcu, code: str) -> dict:
     return {"metadata": {"matchId": f"BIND_NA1_{code}"},
             "info": {"bind": True, "code": code, "puuid": me["puuid"],
                      "riotId": f"{me['gameName']}#{me.get('tagLine', '')}",
-                     "ts": int(time.time() * 1000)}}
+                     "ts": int(time.time() * 1000),
+                     "key": helper_secret()}}       # 暗号：/绑定 后小魄罗记下，用来核对以后每一局的签名
 
 
 def request_bind_code(send) -> tuple[str, str]:
@@ -720,6 +748,7 @@ def request_bind_code(send) -> tuple[str, str]:
     code = f"{secrets.randbelow(10 ** 6):06d}"
     payload = bind_payload(Lcu(*client), code)
     send(payload)
+    save_config_value("bound_signed", True)        # 用新方式（带暗号）申请过绑定码了：不再提醒
     riot_id = payload["info"]["riotId"]
     log(f"已申请绑定码（账号 {riot_id}）")
     return code, riot_id
@@ -826,9 +855,9 @@ def make_sender(args):
     if webhook and not args.url:
         if not bot_id:
             sys.exit("webhook 模式缺少 bot ID：在 helper_config.json 里填 bot_id，或用 --bot-id")
-        return (lambda payload: post_webhook(webhook, bot_id, payload)), "Discord webhook"
+        return (lambda payload: post_webhook(webhook, bot_id, sign_payload(payload))), "Discord webhook"
     if token:
-        return (lambda payload: post(url, token, payload)), f"bot {url}"
+        return (lambda payload: post(url, token, sign_payload(payload))), f"bot {url}"
     sys.exit("还没配置：把 webhook 链接填进旁边的 helper_config.json（或用 --webhook）")
 
 
@@ -3399,6 +3428,13 @@ def run_tray(args) -> None:
                      APP_NAME)
         threading.Thread(target=worker, args=(send, args.backfill, stop), daemon=True).start()
         threading.Thread(target=auto_check, daemon=True).start()
+
+        def remind_rebind():
+            """还没用新方式（带暗号）绑定过：提醒重新绑定一次。以后小魄罗可能只收有签名的对局。"""
+            if not stop.wait(12) and not load_config().get("bound_signed"):
+                t.notify("安全升级：请右键托盘图标 →「绑定 Discord」，再在 Discord 里发一次 /绑定（只要一次）。"
+                         "以后你的对局会带上签名，别人没法冒充你。", APP_NAME)
+        threading.Thread(target=remind_rebind, daemon=True).start()
         start_overlay(stop)
 
     tray.run(setup)
