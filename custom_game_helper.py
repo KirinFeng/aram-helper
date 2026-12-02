@@ -64,7 +64,7 @@ COMMON_DIRS = [r"C:\Riot Games\League of Legends", r"D:\Riot Games\League of Leg
 
 APP_NAME = "对战助手（ARAM群专用）"
 # 版本号：每次发新版（scripts/publish_helper.py）前加一，格式 年.月.日.第几版
-HELPER_VERSION = "2026.12.2.4"
+HELPER_VERSION = "2026.12.2.5"
 # 去哪里看有没有新版本（helper_config.json 里的 update_url 可以换掉它）
 DEFAULT_UPDATE_URL = "https://github.com/KirinFeng/aram-helper/releases/latest/download/latest.json"
 LOG_FILE = HERE / "对战助手.log"
@@ -2867,7 +2867,7 @@ GAME: dict = {"id": None, "champ": 0, "mayhem": False, "picked": []}
 # Mayhem 三选一界面的位置（2026-12-01 按 1920×1080 无边框截图量的）：卡片高度跟着窗口高度缩放、横向居中
 AUG_CARD_CX = (593, 960, 1328)          # 三张卡片的中心 x
 AUG_CARD_HALF, AUG_CARD_Y = 158, (195, 718)
-AUG_NAME_HALF, AUG_NAME_Y = 160, (422, 466)     # 卡片上的海克斯名字
+AUG_NAME_HALF, AUG_NAME_Y = 160, (398, 466)     # 卡片上的海克斯名字（往上留一行：英文长名字会分两行，整块往上挪）
 AUG_TAG_HALF, AUG_TAG_Y = 120, (458, 484)       # 名字下面那一行小字：海克斯是「伤害」「功能」…，属性锻造器写「属性锻造器」
 # 卡片上沿的亮边框：三张都亮才算面板开着，开着才跑 OCR（平时打游戏一个字都不读）。
 # 2026-12-02 量过：三选一截图三张都是 100%（死了画面变暗的也是），平时打游戏最低 30%
