@@ -64,7 +64,7 @@ COMMON_DIRS = [r"C:\Riot Games\League of Legends", r"D:\Riot Games\League of Leg
 
 APP_NAME = "对战助手（ARAM群专用）"
 # 版本号：每次发新版（scripts/publish_helper.py）前加一，格式 年.月.日.第几版
-HELPER_VERSION = "2026.12.1.3"
+HELPER_VERSION = "2026.12.2.1"
 # 去哪里看有没有新版本（helper_config.json 里的 update_url 可以换掉它）
 DEFAULT_UPDATE_URL = "https://github.com/KirinFeng/aram-helper/releases/latest/download/latest.json"
 LOG_FILE = HERE / "对战助手.log"
@@ -195,7 +195,9 @@ SEND_MODE_TABLE = [
     ("bots", "人机", {830, 840, 850, 870, 880, 890}),
     ("tft", "云顶之弈", None),
 ]
-DEFAULT_SEND_MODES = {"aram", "custom"}
+# 默认全部发：播不播报、公不公开只看 Discord 的 /播报设置（2026-12-02 用户要求只认一个地方）。
+# 托盘里「高级：发送给小魄罗的对局」只给连数据都不想交出去的人用
+DEFAULT_SEND_MODES = {k for k, _n, _q in SEND_MODE_TABLE}
 SEND_MODES: set[str] = set(DEFAULT_SEND_MODES)       # 托盘菜单里勾选后实时生效
 DEFAULT_QUEUES = (450, 2400)     # 兼容旧调用：大乱斗队列
 
@@ -812,7 +814,13 @@ def make_sender(args):
               or bot_id_from_token(env.get("DISCORD_TOKEN", "")))
     known = {k for k, _n, _q in SEND_MODE_TABLE}
     SEND_MODES.clear()
-    SEND_MODES.update(m for m in (cfg.get("modes") or DEFAULT_SEND_MODES) if m in known)
+    if cfg.get("send_all_v2"):
+        SEND_MODES.update(m for m in (cfg.get("modes") or DEFAULT_SEND_MODES) if m in known)
+    else:
+        # 以前「勾上的才发」，默认只有大乱斗和内战，常常和 Discord 里的设置对不上：升级后改成全部发一次
+        SEND_MODES.update(DEFAULT_SEND_MODES)
+        save_send_modes()
+        save_config_value("send_all_v2", True)
     url = args.url or env.get("COMPANION_URL") or f"http://127.0.0.1:{env.get('COMPANION_PORT', '8765')}"
     token = args.token or env.get("COMPANION_TOKEN", "")
     if webhook and not args.url:
@@ -879,7 +887,26 @@ def worker(send, backfill: bool, stop) -> None:
 
 # ---------------------------------------------------------------- 自动更新
 UPDATE: dict = {"manifest": None}          # 检查到的新版本：{"version", "url", "sha256", "notes"}
-UPDATE_CHECK_HOURS = 6
+AUTO_UPDATE = {"on": True}                 # 托盘「自动更新」：开着就空闲时自己装新版本（默认开）
+UPDATE_CHECK_HOURS = 2
+# 自动更新只在客户端空闲时做：这些阶段里在选人、打游戏、读结算，重启会打断（也可能漏发这局）
+BUSY_PHASES = {"ChampSelect", "GameStart", "InProgress", "Reconnect", "WaitingForStats", "PreEndOfGame", "EndOfGame"}
+
+
+def update_allowed(phase, pending: bool) -> bool:
+    """现在能不能自动更新（重启助手）：不在选人 / 游戏 / 结算里，也没有还没发出去的对局。"""
+    return phase not in BUSY_PHASES and not pending
+
+
+def client_phase():
+    """客户端现在在哪个阶段（没开客户端、读不到都是 None）。"""
+    conn = CLIENT.get("conn")
+    if not conn:
+        return None
+    try:
+        return Lcu(*conn).get("/lol-gameflow/v1/gameflow-phase")
+    except Exception:
+        return None
 
 
 def version_tuple(v: str) -> tuple:
@@ -3088,6 +3115,7 @@ def run_tray(args) -> None:
                     "（可能在 ^ 小箭头里）。", error=False)
         return
     stop = threading.Event()
+    AUTO_UPDATE["on"] = load_config().get("auto_update", True)
     log(f"{APP_NAME} 已在后台启动，结算发到 {where}")
     try:
         fix_autostart()
@@ -3108,6 +3136,19 @@ def run_tray(args) -> None:
         m = UPDATE["manifest"]
         return f"⬆ 更新到新版本 {m['version']}（点一下）" if m else "检查更新"
 
+    def apply_update(manifest: dict) -> None:
+        """下载、核对校验值、替换，然后重启成新版（新版启动后弹通知说更新了什么）。失败就抛出异常，旧版不动。"""
+        exe = Path(sys.executable)
+        if PORTABLE:
+            update_source(manifest)
+        else:
+            swap_exe(download_update(manifest, exe), exe)
+        save_config_value("just_updated", {"version": manifest["version"], "notes": manifest.get("notes") or ""})
+        log(f"已更新到 {manifest['version']}，正在重启")
+        restart_new(exe)
+        stop.set()
+        tray.stop()
+
     def update_dialog():
         if not (FROZEN or PORTABLE):
             message_box("直接用 Python 运行源码时不能自动更新。", error=False)
@@ -3120,24 +3161,38 @@ def run_tray(args) -> None:
         if not manifest:
             message_box(f"已经是最新版本（{HELPER_VERSION}）。", error=False)
             return
-        exe = Path(sys.executable)
         try:
             tray.notify(f"正在下载新版本 {manifest['version']}…", APP_NAME)
-            if PORTABLE:
-                update_source(manifest)
-            else:
-                swap_exe(download_update(manifest, exe), exe)
+            apply_update(manifest)
         except Exception as e:
             log(f"更新失败：{e}")
             message_box(f"更新失败：{e}")
-            return
-        log(f"已更新到 {manifest['version']}，正在重启")
-        restart_new(exe)
-        stop.set()
-        tray.stop()
+
+    def auto_update(manifest: dict) -> bool:
+        """自动更新：等客户端空闲（不在选人、游戏、结算里，对局也都发出去了）再装，每 30 秒看一次。
+        装好了就重启（返回 True）；失败了退回成只提醒（返回 False）。"""
+        waited = False
+        while not stop.is_set():
+            if not AUTO_UPDATE["on"]:                  # 等的时候用户把自动更新关了
+                return False
+            if update_allowed(client_phase(), bool(PENDING)):
+                break
+            if not waited:
+                log(f"有新版本 {manifest['version']}：等这局打完、结算发出去再自动更新")
+                waited = True
+            if stop.wait(30):
+                return False
+        try:
+            log(f"自动更新到 {manifest['version']}")
+            apply_update(manifest)
+            return True
+        except Exception as e:
+            log(f"自动更新失败：{e}")
+            tray.notify(f"自动更新到 {manifest['version']} 失败：{e}\n可以右键托盘图标 →「更新到新版本」再试。", APP_NAME)
+            return False
 
     def auto_check():
-        """启动 30 秒后检查一次，之后每 6 小时一次；有新版本就弹通知。"""
+        """启动 30 秒后检查一次，之后每 2 小时一次。有新版本：开着「自动更新」就空闲时自己装好，否则弹通知。"""
         if stop.wait(30):
             return
         while True:
@@ -3145,8 +3200,12 @@ def run_tray(args) -> None:
                 m = check_update()
                 if m:
                     log(f"发现新版本 {m['version']}")
-                    tray.notify(f"有新版本 {m['version']}：右键托盘图标 →「更新到新版本」。"
-                                + (f"\n{m['notes']}" if m.get("notes") else ""), APP_NAME)
+                    if AUTO_UPDATE["on"] and (FROZEN or PORTABLE):
+                        if auto_update(m):
+                            return
+                    else:
+                        tray.notify(f"有新版本 {m['version']}：右键托盘图标 →「更新到新版本」。"
+                                    + (f"\n{m['notes']}" if m.get("notes") else ""), APP_NAME)
             except Exception as e:
                 log(f"检查更新失败：{e}")
             if stop.wait(10):              # 两条通知别叠在一起
@@ -3154,6 +3213,11 @@ def run_tray(args) -> None:
             check_news()
             if stop.wait(UPDATE_CHECK_HOURS * 3600):
                 return
+
+    def toggle_auto_update():
+        AUTO_UPDATE["on"] = not AUTO_UPDATE["on"]
+        save_config_value("auto_update", AUTO_UPDATE["on"])
+        log(f"自动更新：{'开' if AUTO_UPDATE['on'] else '关'}")
 
     def news_dialog():
         try:
@@ -3251,6 +3315,8 @@ def run_tray(args) -> None:
         MenuItem(f"版本 {HELPER_VERSION}", enabled=False),
         None,
         MenuItem(update_label, in_thread(update_dialog)),
+        MenuItem("自动更新（空闲时自己装好新版本）", toggle_auto_update, checked=lambda: AUTO_UPDATE["on"],
+                 visible=FROZEN or PORTABLE),
         MenuItem("更新公告", in_thread(news_dialog)),
         MenuItem("英雄联盟语言", submenu=[
             MenuItem("简体中文", change_locale(True), radio=True,
@@ -3258,7 +3324,11 @@ def run_tray(args) -> None:
             MenuItem("英文（默认）", change_locale(False), radio=True,
                      checked=lambda: league_locale_now() not in ("zh_CN", None))]),
         MenuItem("绑定 Discord（获取绑定码）", in_thread(bind_dialog)),
-        MenuItem("发送哪些对局", submenu=[mode_item(k, n) for k, n, _q in SEND_MODE_TABLE]),
+        MenuItem("高级：发送给小魄罗的对局", submenu=[
+            MenuItem("播不播报、公不公开，在 Discord 用 /播报设置 选", enabled=False),
+            MenuItem("这里一般全勾；去掉的模式连数据都不发", enabled=False),
+            None,
+            *[mode_item(k, n) for k, n, _q in SEND_MODE_TABLE]]),
         MenuItem("英雄胜率显示", submenu=[
             MenuItem(lambda: f"显示 overlay（选人胜率、三选一、数据卡）   {hotkey_name(HOTKEYS['all'])}",
                      toggle_overlay, checked=lambda: OVERLAY_ON["on"]),
@@ -3278,8 +3348,14 @@ def run_tray(args) -> None:
     _status_listeners.append(lambda text: tray.set_title(f"{APP_NAME}\n{text}"))
 
     def setup(t: Tray):
-        t.notify("在后台运行中。打完内战或大乱斗约 1 分钟后自动发到 Discord。\n右键托盘图标可以退出。",
-                 APP_NAME)
+        updated = load_config().get("just_updated")
+        if updated:                                    # 刚更新完：说一下更新了什么（只说一次）
+            save_config_value("just_updated", None)
+            t.notify(f"已更新到 {updated.get('version', HELPER_VERSION)}。"
+                     + (f"\n{updated['notes']}" if updated.get("notes") else ""), APP_NAME)
+        else:
+            t.notify("在后台运行中。打完内战或大乱斗约 1 分钟后自动发到 Discord。\n右键托盘图标可以退出。",
+                     APP_NAME)
         threading.Thread(target=worker, args=(send, args.backfill, stop), daemon=True).start()
         threading.Thread(target=auto_check, daemon=True).start()
         start_overlay(stop)
