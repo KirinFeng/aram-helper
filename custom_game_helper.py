@@ -64,7 +64,7 @@ COMMON_DIRS = [r"C:\Riot Games\League of Legends", r"D:\Riot Games\League of Leg
 
 APP_NAME = "对战助手（ARAM群专用）"
 # 版本号：每次发新版（scripts/publish_helper.py）前加一，格式 年.月.日.第几版
-HELPER_VERSION = "2026.12.2.5"
+HELPER_VERSION = "2026.12.3.1"
 # 去哪里看有没有新版本（helper_config.json 里的 update_url 可以换掉它）
 DEFAULT_UPDATE_URL = "https://github.com/KirinFeng/aram-helper/releases/latest/download/latest.json"
 LOG_FILE = HERE / "对战助手.log"
@@ -167,6 +167,16 @@ class Lcu:
                                      headers={"Authorization": f"Basic {self.auth}"})
         with urllib.request.urlopen(req, context=self.ctx, timeout=15) as r:
             return json.load(r)
+
+    def send(self, method: str, path: str, body=None):
+        """PUT / PATCH / POST 给客户端（一键带出装、召唤师技能用）。"""
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(self.base + path, data=data, method=method,
+                                     headers={"Authorization": f"Basic {self.auth}",
+                                              "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, context=self.ctx, timeout=15) as r:
+            raw = r.read()
+        return json.loads(raw) if raw else None
 
     def recent_games(self, n: int = 20) -> list[dict]:
         data = self.get("/lol-match-history/v1/products/lol/current-summoner/matches"
@@ -3145,16 +3155,128 @@ def augment_watcher(stats: Stats, overlay: Overlay, stop) -> None:
             stop.wait(5)
 
 
+# ---------------------------------------------------------------- 一键带出装 / 召唤师技能（2026-12-03）
+# 参考 OP.GG 桌面版的「自动出装 / 自动召唤师技能」（只参考功能；数据是我们自己的 aramkit）：
+# 选人时英雄一换，就把 aramkit 上这个英雄每种玩法最好的一套出装写成客户端的「装备方案」
+# （进游戏后商店的推荐装备里能看到），召唤师技能换成胜率最高的那一对。
+# 客户端接口：装备方案 GET/PUT /lol-item-sets/v1/item-sets/{summonerId}/sets（只换我们自己那一套，别人的方案原样留着）；
+# 召唤师技能 PATCH /lol-champ-select/v1/session/my-selection。aramkit 没有符文数据，所以不带符文。
+LOADOUT = {"items": True, "spells": False}     # 托盘开关：出装默认开（只多一套方案，不碍事），换技能默认关
+ITEM_SET_TAG = "小魄罗"                        # 我们写的装备方案标题都以它开头：换英雄时先删掉旧的
+FLASH = 4
+
+
+def load_loadout() -> None:
+    saved = load_config().get("loadout")
+    if isinstance(saved, dict):
+        LOADOUT.update({k: bool(v) for k, v in saved.items() if k in LOADOUT})
+
+
+def item_set(stats: Stats, champ_id: int, uid: str) -> dict | None:
+    """这个英雄的装备方案：每种玩法（暴击 / 战士 / 坦克……）一栏，栏名写玩法和胜率。没有出装数据就不写。"""
+    d = stats.detail(champ_id)
+    if not d or not d.get("builds"):
+        return None
+    blocks = [{"type": f"{stats.name('archetypes', b['key'])}  {stats.t('wr', pct(b['wr']))}",
+               "hideIfSummonerSpell": "", "showIfSummonerSpell": "",
+               "items": [{"id": str(i), "count": 1} for i in b["items"]]}
+              for b in d["builds"][:6]]
+    return {"title": f"{ITEM_SET_TAG} {stats.champ_name(champ_id)}", "type": "custom", "map": "any", "mode": "any",
+            "associatedChampions": [int(champ_id)], "associatedMaps": [12],      # 12 = 嚎哭深渊（大乱斗、Mayhem）
+            "blocks": blocks, "preferredItemSlots": [], "sortrank": 0, "priority": True, "startedFrom": "blank",
+            "uid": uid}
+
+
+def merge_item_sets(current: dict, mine: dict | None) -> dict:
+    """客户端原来的装备方案去掉我们以前写的，再加上这次的（mine 为 None 就只删）。"""
+    sets = [s for s in current.get("itemSets") or [] if not str(s.get("title", "")).startswith(ITEM_SET_TAG)]
+    if mine:
+        sets.append(mine)
+    return {**current, "itemSets": sets, "timestamp": int(time.time() * 1000)}
+
+
+def spell_pair(best: list[int], now: tuple[int, int]) -> dict | None:
+    """要换成的召唤师技能 {"spell1Id", "spell2Id"}；闪现留在原来那个键（D 或 F）。已经是这两个就返回 None。"""
+    if len(best) != 2 or set(best) == set(now):
+        return None
+    a, b = best
+    if FLASH in best and FLASH in now:
+        other = b if a == FLASH else a
+        a, b = (FLASH, other) if now[0] == FLASH else (other, FLASH)
+    elif FLASH in best:                          # 原来没带闪现：闪现放 F（大多数人的习惯）
+        other = b if a == FLASH else a
+        a, b = other, FLASH
+    return {"spell1Id": a, "spell2Id": b}
+
+
+def apply_loadout(lcu: Lcu, stats: Stats, session: dict, champ_id: int) -> list[str]:
+    """按开关给这个英雄带上出装方案 / 召唤师技能。返回做了哪些事（写日志用）。"""
+    done = []
+    if LOADOUT["items"]:
+        me = lcu.get("/lol-summoner/v1/current-summoner")
+        path = f"/lol-item-sets/v1/item-sets/{me['summonerId']}/sets"
+        current = lcu.get(path) or {}
+        uid = next((s.get("uid") for s in current.get("itemSets") or []
+                    if str(s.get("title", "")).startswith(ITEM_SET_TAG) and s.get("uid")), None)
+        import uuid
+        mine = item_set(stats, champ_id, uid or str(uuid.uuid4()))
+        if mine:
+            lcu.send("PUT", path, merge_item_sets(current, mine))
+            done.append(f"装备方案（{len(mine['blocks'])} 套）")
+    if LOADOUT["spells"]:
+        d = stats.detail(champ_id) or {}
+        cell = session.get("localPlayerCellId")
+        p = next((p for p in session.get("myTeam") or [] if p.get("cellId") == cell), {})
+        change = spell_pair(d.get("spells") or [], (p.get("spell1Id") or 0, p.get("spell2Id") or 0))
+        if change:
+            lcu.send("PATCH", "/lol-champ-select/v1/session/my-selection", change)
+            done.append("召唤师技能 " + " + ".join(stats.name("summoner-spells", change[k])
+                                                for k in ("spell1Id", "spell2Id")))
+    return done
+
+
+def loadout_watcher(stats: Stats, stop) -> None:
+    """选人时英雄一换（roll、换替补席）就带一次；同一个英雄只带一次，所以自己手动改了技能不会被改回去。"""
+    last_champ, last_err = 0, ""
+    while not stop.wait(1.5):
+        conn = CLIENT.get("conn")
+        if not conn or not (LOADOUT["items"] or LOADOUT["spells"]):
+            last_champ = 0
+            continue
+        try:
+            lcu = Lcu(*conn)
+            if lcu.get("/lol-gameflow/v1/gameflow-phase") != "ChampSelect":
+                last_champ = 0
+                continue
+            session = lcu.get("/lol-champ-select/v1/session")
+            champ = my_champion(session)
+            if not champ or champ == last_champ or not session.get("benchEnabled"):   # 只管大乱斗 / Mayhem
+                continue
+            stats.refresh()
+            if not stats.ready():
+                continue
+            done = apply_loadout(lcu, stats, session, champ)
+            last_champ = champ
+            if done:
+                log(f"给 {stats.champ_name(champ)} 带上了：{'、'.join(done)}")
+        except Exception as e:
+            if repr(e) != last_err:
+                log(f"一键带出装出错：{e!r}")
+            last_err = repr(e)
+
+
 def start_overlay(stop) -> Overlay | None:
     if sys.platform != "win32":
         return None
     import threading
     OVERLAY_ON["on"] = load_config().get("overlay", True)
     load_hotkeys()
+    load_loadout()
     overlay, stats = Overlay(), Stats()
     overlay.start()
     threading.Thread(target=overlay_feeder, args=(stats, overlay, stop), daemon=True).start()
     threading.Thread(target=augment_watcher, args=(stats, overlay, stop), daemon=True).start()
+    threading.Thread(target=loadout_watcher, args=(stats, stop), daemon=True).start()
     return overlay
 
 
@@ -3362,6 +3484,13 @@ def run_tray(args) -> None:
     def toggle_overlay():
         set_overlay_on(not OVERLAY_ON["on"])
 
+    def toggle_loadout(key: str):
+        def run():
+            LOADOUT[key] = not LOADOUT[key]
+            save_config_value("loadout", LOADOUT)
+            log(f"一键带出装设置：{LOADOUT}")
+        return run
+
     def change_hotkey(kind: str, what: str):
         """「改快捷键」：等用户按下新的组合键，能用就存起来、马上生效。"""
         def run():
@@ -3408,6 +3537,11 @@ def run_tray(args) -> None:
                      change_hotkey("all", "显示 / 隐藏全部 overlay")),
             MenuItem(lambda: f"改快捷键：英雄数据卡（现在是 {hotkey_name(HOTKEYS['card'])}）",
                      change_hotkey("card", "英雄数据卡")),
+            None,
+            MenuItem("选人时自动写出装方案（进游戏后商店推荐里能看到）", toggle_loadout("items"),
+                     checked=lambda: LOADOUT["items"]),
+            MenuItem("选人时自动换成胜率最高的召唤师技能", toggle_loadout("spells"),
+                     checked=lambda: LOADOUT["spells"]),
             None,
             MenuItem("英雄和海克斯数据来自 aramkit.cn", enabled=False)]),
         MenuItem("打开日志", open_log),
