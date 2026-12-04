@@ -20,15 +20,34 @@ jobs:
     env:
       PYTHONUTF8: "1"        # GitHub 的 Windows 机器默认是英文编码，打印中文会报错
     steps:
+      # 这个标签的 Release 已经有了（GitHub 没及时触发，已经用 publish_helper.py --local 在本机打包上传过；
+      # 之后 GitHub 才补跑）：后面全部跳过、算成功，不再因为「Release 已存在」失败、发失败邮件
+      - name: Release 已经有了就跳过
+        id: check
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view $env:TAG --repo "${{ github.repository }}" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            "skip=true" >> $env:GITHUB_OUTPUT
+            Write-Host "$($env:TAG) 的 Release 已经发过了，这次不打包"
+          }
+          exit 0
+
       - uses: actions/checkout@v4
+        if: steps.check.outputs.skip != 'true'
         with:
           fetch-depth: 0   # 要读标签注释
 
       - uses: actions/setup-python@v5
+        if: steps.check.outputs.skip != 'true'
         with:
           python-version: "3.12"
 
       - name: 检查版本号和标签一致
+        if: steps.check.outputs.skip != 'true'
         shell: pwsh
         env:
           TAG: ${{ github.ref_name }}
@@ -39,12 +58,14 @@ jobs:
           }
 
       - name: 打包
+        if: steps.check.outputs.skip != 'true'
         run: |
           python -m pip install -r requirements-build.txt
           python portable.py
           python build.py
 
       - name: 写版本说明，发 Release
+        if: steps.check.outputs.skip != 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
