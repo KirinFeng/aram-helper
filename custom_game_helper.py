@@ -64,7 +64,7 @@ COMMON_DIRS = [r"C:\Riot Games\League of Legends", r"D:\Riot Games\League of Leg
 
 APP_NAME = "对战助手（ARAM群专用）"
 # 版本号：每次发新版（scripts/publish_helper.py）前加一，格式 年.月.日.第几版
-HELPER_VERSION = "2026.12.3.1"
+HELPER_VERSION = "2026.12.3.2"
 # 去哪里看有没有新版本（helper_config.json 里的 update_url 可以换掉它）
 DEFAULT_UPDATE_URL = "https://github.com/KirinFeng/aram-helper/releases/latest/download/latest.json"
 LOG_FILE = HERE / "对战助手.log"
@@ -1117,6 +1117,147 @@ def set_autostart(on: bool) -> None:
                 winreg.DeleteValue(k, AUTOSTART_NAME)
             except OSError:
                 pass
+
+
+# ---------------------------------------------------------------- 桌面快捷方式和图标（2026-12-03）
+# 便携版的 对战助手.exe 是官方 pythonw.exe 改名，不能把图标打进去（签名会失效），快捷方式默认就是 Python 图标。
+# 所以把「战」字图标写成 对战助手.ico 放在 exe 旁边，快捷方式指向它。快捷方式用 ctypes 调 Windows 的
+# IShellLink 写，不用 PowerShell / VBS（开着「智能应用控制」的电脑会拦没签名的脚本）。
+ICON_FILE_NAME = "对战助手.ico"
+SHORTCUT_NAME = "对战助手.lnk"
+OLD_EXE_NAMES = ("对战助手.exe", "对战助手（ARAM群专用）.exe")   # 便携版、旧版 PyInstaller exe
+
+
+def write_icon_file(folder: Path = None) -> Path:
+    """exe 旁边写一份「战」字图标（内容一样就不重写）。"""
+    path = Path(folder or HERE) / ICON_FILE_NAME
+    try:
+        if not path.exists() or path.read_bytes() != ICON_ICO:
+            path.write_bytes(ICON_ICO)
+    except OSError as e:
+        log(f"写图标文件失败：{e}")
+    return path
+
+
+def desktop_dir() -> Path:
+    """当前用户的桌面（桌面挪到 OneDrive 等地方也对）。"""
+    import ctypes
+    buf = ctypes.create_unicode_buffer(260)
+    ctypes.windll.shell32.SHGetFolderPathW(None, 0x10, None, 0, buf)     # CSIDL_DESKTOPDIRECTORY
+    return Path(buf.value)
+
+
+class ShellLink:
+    """Windows 的快捷方式（.lnk）：ctypes 直接调 IShellLinkW / IPersistFile。"""
+    CLSID = "{00021401-0000-0000-C000-000000000046}"
+    IID_LINK = "{000214F9-0000-0000-C000-000000000046}"
+    IID_FILE = "{0000010B-0000-0000-C000-000000000046}"
+
+    def __init__(self):
+        import ctypes
+        self.c = ctypes
+        ole = ctypes.windll.ole32
+        ole.CoInitializeEx(None, 2)                       # COINIT_APARTMENTTHREADED；已经初始化过也没关系
+        self.link = ctypes.c_void_p()
+        hr = ole.CoCreateInstance(ctypes.byref(self._guid(self.CLSID)), None, 1,
+                                  ctypes.byref(self._guid(self.IID_LINK)), ctypes.byref(self.link))
+        if hr:
+            raise OSError(f"CoCreateInstance 失败 0x{hr & 0xFFFFFFFF:08X}")
+        self.file = ctypes.c_void_p()
+        self._call(self.link, 0, ctypes.byref(self._guid(self.IID_FILE)), ctypes.byref(self.file))
+
+    def _guid(self, s: str):
+        c = self.c
+
+        class GUID(c.Structure):
+            _fields_ = [("a", c.c_uint32), ("b", c.c_uint16), ("c", c.c_uint16), ("d", c.c_ubyte * 8)]
+        g = GUID()
+        c.windll.ole32.CLSIDFromString(s, c.byref(g))
+        return g
+
+    def _call(self, obj, index: int, *args):
+        c = self.c
+
+        def argtype(a):
+            if isinstance(a, (str, c.Array)):           # 字符串、create_unicode_buffer 的缓冲区
+                return c.c_wchar_p
+            if isinstance(a, c._SimpleCData):           # c_int、c_uint32、c_void_p……
+                return type(a)
+            return c.c_void_p                           # byref(...)
+        vtbl = c.cast(obj, c.POINTER(c.POINTER(c.c_void_p))).contents
+        fn = c.WINFUNCTYPE(c.c_long, c.c_void_p, *map(argtype, args))(vtbl[index])
+        hr = fn(obj, *args)
+        if hr < 0:
+            raise OSError(f"IShellLink 调用 {index} 失败 0x{hr & 0xFFFFFFFF:08X}")
+        return hr
+
+    def load(self, path: Path) -> "ShellLink":
+        self._call(self.file, 5, str(path), self.c.c_uint32(0))             # IPersistFile::Load
+        return self
+
+    def target(self) -> str:
+        buf = self.c.create_unicode_buffer(1024)
+        self._call(self.link, 3, buf, self.c.c_int(1024), self.c.c_void_p(), self.c.c_uint32(4))  # GetPath，SLGP_RAWPATH
+        return buf.value
+
+    def icon(self) -> str:
+        buf, index = self.c.create_unicode_buffer(1024), self.c.c_int()
+        self._call(self.link, 16, buf, self.c.c_int(1024), self.c.byref(index))   # GetIconLocation
+        return buf.value
+
+    def save(self, path: Path, target: Path, workdir: Path, icon: Path, description: str = "") -> None:
+        self._call(self.link, 20, str(target))                              # SetPath
+        self._call(self.link, 9, str(workdir))                              # SetWorkingDirectory
+        self._call(self.link, 17, str(icon), self.c.c_int(0))               # SetIconLocation
+        if description:
+            self._call(self.link, 7, description)                           # SetDescription
+        self._call(self.file, 6, str(path), self.c.c_int(1))                # IPersistFile::Save
+
+    def close(self) -> None:
+        for obj in (self.file, self.link):
+            if obj:
+                self._call(obj, 2)                                          # Release
+
+
+def ours(target: str, folder: Path = None) -> bool:
+    """快捷方式指向的是不是这个文件夹里的助手（便携版或者旧版 exe）。"""
+    t = Path(target)
+    return t.name in OLD_EXE_NAMES and str(t.parent).lower() == str(Path(folder or HERE)).lower()
+
+
+def make_shortcut(path: Path | None = None) -> Path:
+    """在桌面建（或者覆盖）「对战助手」快捷方式，带「战」字图标。"""
+    path = path or desktop_dir() / SHORTCUT_NAME
+    link = ShellLink()
+    try:
+        link.save(path, Path(sys.executable), HERE, write_icon_file(), APP_NAME)
+    finally:
+        link.close()
+    log(f"建了桌面快捷方式 {path}")
+    return path
+
+
+def fix_shortcuts() -> int:
+    """启动时：桌面上指向这个助手的快捷方式（包括旧版 exe 留下的、已经失效的）改成现在的 exe 和「战」字图标。"""
+    fixed = 0
+    try:
+        icon = write_icon_file()
+        for lnk in desktop_dir().glob("*.lnk"):
+            link = ShellLink()
+            try:
+                target = link.load(lnk).target()
+                if ours(target) and link.icon().lower() != str(icon).lower():   # 已经改好的不再动
+                    link.save(lnk, Path(sys.executable), HERE, icon, APP_NAME)
+                    fixed += 1
+            except OSError:
+                pass                                    # 读不了的快捷方式不管
+            finally:
+                link.close()
+    except Exception as e:
+        log(f"检查桌面快捷方式出错：{e!r}")
+    if fixed:
+        log(f"桌面上 {fixed} 个对战助手快捷方式换成了现在的程序和「战」字图标")
+    return fixed
 
 
 def message_box(text: str, error: bool = True) -> None:
@@ -3313,6 +3454,8 @@ def run_tray(args) -> None:
         fix_autostart()
     except OSError as e:
         log(f"检查开机自启失败：{e}")
+    if PORTABLE:                                       # 便携版的 exe 是 Python 图标：桌面快捷方式换成「战」字图标
+        fix_shortcuts()
     tray: Tray
 
     def in_thread(fn):
@@ -3484,6 +3627,14 @@ def run_tray(args) -> None:
     def toggle_overlay():
         set_overlay_on(not OVERLAY_ON["on"])
 
+    def shortcut_dialog():
+        try:
+            make_shortcut()
+            tray.notify("桌面上建好了「对战助手」快捷方式（蓝色「战」字图标）。", APP_NAME)
+        except Exception as e:
+            log(f"建桌面快捷方式失败：{e!r}")
+            tray.notify(f"建快捷方式失败：{e}", APP_NAME)
+
     def toggle_loadout(key: str):
         def run():
             LOADOUT[key] = not LOADOUT[key]
@@ -3547,6 +3698,7 @@ def run_tray(args) -> None:
         MenuItem("打开日志", open_log),
         MenuItem("开机自动启动", lambda: set_autostart(not autostart_enabled()),
                  checked=autostart_enabled, visible=FROZEN or PORTABLE),
+        MenuItem("在桌面创建快捷方式", in_thread(shortcut_dialog), visible=PORTABLE),
         MenuItem("退出", on_quit)])
 
     _status_listeners.append(lambda text: tray.set_title(f"{APP_NAME}\n{text}"))
