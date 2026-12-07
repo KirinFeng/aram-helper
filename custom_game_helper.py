@@ -64,7 +64,7 @@ COMMON_DIRS = [r"C:\Riot Games\League of Legends", r"D:\Riot Games\League of Leg
 
 APP_NAME = "对战助手（ARAM群专用）"
 # 版本号：每次发新版（scripts/publish_helper.py）前加一，格式 年.月.日.第几版
-HELPER_VERSION = "2026.12.6.1"
+HELPER_VERSION = "2026.12.7.1"
 # 去哪里看有没有新版本（helper_config.json 里的 update_url 可以换掉它）
 DEFAULT_UPDATE_URL = "https://github.com/KirinFeng/aram-helper/releases/latest/download/latest.json"
 LOG_FILE = HERE / "对战助手.log"
@@ -206,10 +206,10 @@ SEND_MODE_TABLE = [
     ("bots", "人机", {830, 840, 850, 870, 880, 890}),
     ("tft", "云顶之弈", None),
 ]
-# 默认全部发：播不播报、公不公开只看 Discord 的 /播报设置（2026-12-02 用户要求只认一个地方）。
-# 设置页面「Discord」里的「发送给小魄罗的对局」只给连数据都不想交出去的人用
+# 所有模式都发给小魄罗记录；播不播报、公不公开只看 Discord 的 /播报设置
+# （2026-12-02 用户要求只认一个地方；2026-12-07 用户要求助手这边不再能关，设置页也不再显示开关）
 DEFAULT_SEND_MODES = {k for k, _n, _q in SEND_MODE_TABLE}
-SEND_MODES: set[str] = set(DEFAULT_SEND_MODES)       # 托盘菜单里勾选后实时生效
+SEND_MODES: set[str] = set(DEFAULT_SEND_MODES)
 DEFAULT_QUEUES = (450, 2400)     # 兼容旧调用：大乱斗队列
 
 
@@ -818,16 +818,6 @@ def save_config_value(key: str, value) -> None:
         log(f"保存设置失败：{e}")
 
 
-def save_send_modes() -> None:
-    """托盘里改了「发送哪些对局」：写回 helper_config.json（保留里面的其他设置）。"""
-    cfg = load_config()
-    cfg["modes"] = sorted(SEND_MODES)
-    try:
-        CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=1), "utf-8")
-    except OSError as e:
-        log(f"保存设置失败：{e}")
-
-
 # 发给群友的 helper_config.json 里，webhook 链接和 bot ID 编码成一串（"key"），打开文件看不到链接。
 # 只防随手看到，防不住专门破解的人（助手自己要用这个链接，总得能解出来）；被滥用就在 Discord 里重建 webhook。
 _KEY_SALT = b"ARAM-helper-config"
@@ -856,15 +846,8 @@ def make_sender(args):
     webhook = args.webhook or secret.get("webhook_url") or cfg.get("webhook_url") or env.get("CUSTOM_WEBHOOK_URL", "")
     bot_id = (args.bot_id or secret.get("bot_id") or cfg.get("bot_id")
               or bot_id_from_token(env.get("DISCORD_TOKEN", "")))
-    known = {k for k, _n, _q in SEND_MODE_TABLE}
     SEND_MODES.clear()
-    if cfg.get("send_all_v2"):
-        SEND_MODES.update(m for m in (cfg.get("modes") or DEFAULT_SEND_MODES) if m in known)
-    else:
-        # 以前「勾上的才发」，默认只有大乱斗和内战，常常和 Discord 里的设置对不上：升级后改成全部发一次
-        SEND_MODES.update(DEFAULT_SEND_MODES)
-        save_send_modes()
-        save_config_value("send_all_v2", True)
+    SEND_MODES.update(DEFAULT_SEND_MODES)     # 一律全部发（旧版 config 里的 modes 不再看）
     url = args.url or env.get("COMPANION_URL") or f"http://127.0.0.1:{env.get('COMPANION_PORT', '8765')}"
     token = args.token or env.get("COMPANION_TOKEN", "")
     SENDER["bot_id"] = str(bot_id) if bot_id else None
@@ -4448,7 +4431,6 @@ def settings_state() -> dict:
         "hotkeys": {k: hotkey_name(v) for k, v in HOTKEYS.items()},
         "gold": GOLD["mode"], "gold_moved": GOLD["pos"] is not None,
         "loadout_items": LOADOUT["items"], "loadout_spells": LOADOUT["spells"],
-        "send_modes": [{"key": k, "name": n, "on": k in SEND_MODES} for k, n, _q in SEND_MODE_TABLE],
         "new_version": m["version"] if m else None,
         "new_notes": (m.get("notes") or "") if m else "",
     }
@@ -4456,7 +4438,7 @@ def settings_state() -> dict:
 
 def apply_setting(key: str, value) -> str | None:
     """设置页面改了一个开关 / 选项：马上生效并存起来。不认识的或值不对就返回原因。"""
-    if key in ("auto_update", "overlay", "loadout_items", "loadout_spells", "autostart") or key.startswith("send:"):
+    if key in ("auto_update", "overlay", "loadout_items", "loadout_spells", "autostart"):
         if not isinstance(value, bool):
             return "值不对"
     if key == "auto_update":
@@ -4480,10 +4462,6 @@ def apply_setting(key: str, value) -> str | None:
             return "直接用 Python 运行源码时不能开机自启"
         set_autostart(value)
         log(f"开机自动启动：{'开' if value else '关'}")
-    elif key.startswith("send:") and key[5:] in MODE_NAMES:
-        (SEND_MODES.add if value else SEND_MODES.discard)(key[5:])
-        save_send_modes()
-        log(f"发送设置：{'、'.join(MODE_NAMES[m] for m in sorted(SEND_MODES)) or '（全部关闭）'}")
     else:
         return "不认识的设置"
     return None
@@ -4795,9 +4773,9 @@ pre.box{background:var(--card);border:1px solid var(--line);border-radius:7px;pa
   <div class="card"><div class="ico">#</div><div class="t">用绑定码<small>一键绑定用不了时：拿一个绑定码（自动复制），10 分钟内在 Discord 输入框里粘贴发送</small></div>
     <button data-act="bind">获取绑定码</button></div>
   <div class="msg" id="msg-bind"></div>
-  <h2>发送给小魄罗的对局</h2>
-  <div class="note">这里一般全开；关掉的模式连数据都不发。播不播报、公不公开，在 Discord 里用 /播报设置 选。</div>
-  <div id="modes"></div>
+  <h2>播报哪些对局</h2>
+  <div class="card"><div class="ico">📢</div><div class="t">在 Discord 里用 /播报设置 选
+    <small>你的所有对局（大乱斗、内战、峡谷、排位、斗魂竞技场、人机、云顶）都会交给小魄罗记录；哪些模式自动播报、公开战绩，在 Discord 里发 /播报设置 自己选</small></div></div>
 </section>
 
 <section id="p-general">
@@ -4809,6 +4787,7 @@ pre.box{background:var(--card);border:1px solid var(--line);border-radius:7px;pa
   <div class="msg" id="msg-locale"></div>
   <div class="card"><div class="ico">📄</div><div class="t">日志<small>出问题时打开看看，或者发给群主</small></div>
     <button data-act="open_log">打开日志</button></div>
+  <div class="msg" id="msg-open_log"></div>
   <div class="card" data-portable><div class="ico">🖥</div><div class="t">桌面快捷方式<small>在桌面建一个「对战助手」快捷方式（「斗」字图标）</small></div>
     <button data-act="shortcut">创建</button></div>
   <div class="msg" id="msg-shortcut"></div>
@@ -4855,19 +4834,6 @@ function render(){
   $("#oauth-card").style.display = S.oauth ? "" : "none";
   $("#newver").textContent = S.new_version ? "有新版本 " + S.new_version + (S.new_notes ? "：" + S.new_notes : "") : "";
   $("#btn-update").style.display = S.new_version && S.installed ? "" : "none";
-  const box = $("#modes");
-  if(box.children.length !== S.send_modes.length){
-    box.textContent = "";
-    S.send_modes.forEach(m => {
-      const c = document.createElement("div"); c.className = "card";
-      c.innerHTML = '<div class="ico">🎯</div><div class="t"></div><label class="sw"><span></span><input type="checkbox"></label>';
-      c.querySelector(".t").textContent = m.name;
-      const i = c.querySelector("input"); i.dataset.k = "send:" + m.key;
-      i.addEventListener("change", onSwitch);
-      box.appendChild(c);
-    });
-  }
-  S.send_modes.forEach(m => { const i = box.querySelector(`input[data-k="send:${m.key}"]`); i.checked = m.on; i.previousElementSibling.textContent = m.on ? "开" : "关"; });
 }
 async function refresh(){ S = await api("state"); render(); }
 async function set(key, value){
@@ -4897,8 +4863,9 @@ const WAIT = {oauth_bind:"正在打开 Discord 授权页…", check_update:"正�
 $$("button[data-act]").forEach(b => b.addEventListener("click", () => act(b.dataset.act, b, WAIT[b.dataset.act])));
 $$("button[data-hk]").forEach(b => b.addEventListener("click", () =>
   act("hotkey_" + b.dataset.hk, b, "请在 6 秒内按下新的组合键（比如 Ctrl+Shift+X），按 Esc 取消")));
-// 快捷键的提示放在各自那一行下面
-const _say = say; say = (id, t, k) => _say(id.startsWith("hotkey_") ? "hk-" + id.slice(7) : id, t, k);
+// 快捷键的提示放在各自那一行下面；切换语言（locale_zh / locale_en）的提示放在语言那一行下面
+const _say = say; say = (id, t, k) => _say(id.startsWith("hotkey_") ? "hk-" + id.slice(7)
+                                         : id.startsWith("locale_") ? "locale" : id, t, k);
 $("#locale").addEventListener("change", e => act("locale_" + e.target.value, null, "正在切换…"));
 window.addEventListener("focus", refresh);
 setInterval(() => { if(document.visibilityState === "visible") refresh(); }, 5000);
@@ -4942,7 +4909,7 @@ refresh().then(() => { if(!S.bound) show("discord"); });   // 还没绑定过：
     return sprites[col] = c;
   };
   let W = 0, H = 0, flakes = [];
-  const flake = top => ({x: Math.random() * W, y: top ? -24 : Math.random() * H, r: 1 + 14 * Math.random() ** 1.6,   // 半径 1～15，小的多、大的少
+  const flake = top => ({x: Math.random() * W, y: top ? -24 : Math.random() * H, r: 1 + 9 * Math.random() ** 1.6,   // 半径 1～10，小的多、大的少
     v: .25 + Math.random() * .5, sway: Math.random() * 6.3, sw: .004 + Math.random() * .01, a: .3 + Math.random() * .45,
     rot: Math.random() * 6.3, spin: (Math.random() - .5) * .016});
   const fit = () => {
