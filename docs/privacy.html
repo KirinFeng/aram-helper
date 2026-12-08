@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>隐私政策 / Privacy Policy — ARAM群小助手</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+<header>
+  <h1>隐私政策 / Privacy Policy</h1>
+  <div class="meta">ARAM群小助手（Discord bot「小魄罗」）和配套的「对战助手」 · 最后更新 / Last updated: 2026-12-08</div>
+  <div class="lang"><a href="#zh">中文</a><a href="#en">English</a><a href="terms.html">服务条款 / Terms of Service</a></div>
+</header>
+
+<section class="card" id="zh">
+<h2>这是什么</h2>
+<p>「ARAM群小助手」（下称小魄罗）是一个私人 Discord 群的英雄联盟战绩 bot，只在群主允许的少数几个 Discord 服务器里运行，不对外开放。「对战助手」是群友自愿装在自己电脑上的小程序，把英雄联盟客户端里的对局结算发给小魄罗。两者都是个人业余项目，没有广告，不收费，不出售任何数据。</p>
+
+<h2>我们存了哪些数据</h2>
+<div class="scroll"><table>
+<tr><th>数据</th><th>什么时候存</th><th>用来做什么</th></tr>
+<tr><td>Discord 用户 ID、所在服务器 ID</td><td>你绑定账号、使用命令、改设置时</td><td>知道是谁、在哪个服务器</td></tr>
+<tr><td>绑定的 Riot ID（名字#tag）和对应的 PUUID</td><td>你用 /绑定 或一键绑定时</td><td>找到你的对局</td></tr>
+<tr><td>对局数据：英雄、KDA、伤害、出装、符文、海克斯、胜负、时长等</td><td>绑定的人打完一局后（来自 Riot 官方接口或对战助手）</td><td>结算播报、/战绩、排行榜、周报、称号</td></tr>
+<tr><td>同一局里其他玩家的 Riot ID 和对局数据</td><td>同上（一局的结算本来就包含 10 个人）</td><td>画结算卡片、算称号和统计</td></tr>
+<tr><td>你的设置：语言、播报哪些模式、要不要吐槽奖</td><td>你用 /语言、/播报设置 时</td><td>按你的设置显示和播报</td></tr>
+<tr><td>战犯投票（实锤 / 冤枉）</td><td>你点投票按钮时</td><td>计算战犯是否平反</td></tr>
+<tr><td>对战助手的暗号（随机生成的密钥）</td><td>你第一次绑定时</td><td>核对对局确实是你的助手发的，防伪造</td></tr>
+<tr><td>服务器设置：播报频道、语音频道、语言、声音</td><td>管理员设置时</td><td>在对的地方播报</td></tr>
+</table></div>
+<p>我们<strong>不</strong>存：你的 Riot 或 Discord 密码、Discord 消息内容、邮箱、IP 地址、支付信息。</p>
+
+<h3>一键绑定（Discord 授权）</h3>
+<p>用对战助手的「用 Discord 一键绑定」时，Discord 会让你授权 <code>identify</code> 权限。小魄罗只用它读一次你的 Discord 用户 ID，读完马上把授权吊销，不保存授权令牌，也不读取邮箱、好友或服务器列表。</p>
+
+<h3>开局情报</h3>
+<p>开着对战助手的玩家开局时，助手会用英雄联盟客户端查对面玩家最近的公开战绩，发给小魄罗在群里播报一次。这些数据只用来生成那一条播报，<strong>不存进数据库</strong>。</p>
+
+<h2>对战助手在你电脑上做什么</h2>
+<ul>
+  <li>只读取本机英雄联盟客户端的本地接口（对局历史、选人信息、游戏内公开的对局数据），不读其他程序，不上传文件。</li>
+  <li>把你打完的对局结算发到群里一个只有管理员能看的 Discord 频道，由小魄罗读取。</li>
+  <li>设置、发送记录、日志存在助手自己的文件夹里，不上传。</li>
+  <li>选人胜率等统计数据从公开网站下载，下载时不发送你的任何信息。</li>
+  <li>检查更新时访问 GitHub，不发送你的任何信息。</li>
+</ul>
+
+<h2>数据给了谁</h2>
+<ul>
+  <li><strong>Discord 服务器里的成员</strong>：结算播报、/战绩、排行榜会在群里公开显示。你可以用 /播报设置 关掉某些模式，关掉的模式不播报、别人也查不到。</li>
+  <li><strong>Riot Games</strong>：小魄罗用 Riot 官方接口按 Riot ID 查对局。</li>
+  <li><strong>微软语音服务</strong>：语音播报的文字（输赢、称号、英雄名）会发给微软的文字转语音服务生成声音。</li>
+  <li>除此之外不和任何人分享，不出售，不用于广告。</li>
+</ul>
+
+<h2>存在哪里、存多久</h2>
+<p>数据存在一台位于美国的 Google Cloud 服务器上，只有群主能登录。数据库每天自动备份一次，备份只留最近 14 份。对局数据会一直保留，用来算长期战绩；你解绑或要求删除后按下面的方式处理。</p>
+
+<h2>怎么删除你的数据</h2>
+<ul>
+  <li><strong>/解绑</strong>：马上删除你的绑定（Riot ID 和 Discord 账号的对应关系）；不填号、全部解绑时连助手暗号一起删。之后你的新对局不会再被记录和播报。</li>
+  <li><strong>全部删除</strong>：在 Discord 服务器里联系管理员，或者在 <a href="https://github.com/KirinFeng/aram-helper/issues">GitHub</a> 留言，我们会删除你的设置、投票，并把你在对局记录里的名字匿名化。备份会在 14 天内自然轮换掉。</li>
+  <li>不想被记录也可以直接不绑定、不装对战助手。</li>
+</ul>
+
+<h2>未成年人</h2>
+<p>小魄罗不面向 13 岁以下的用户（以 Discord 的年龄要求为准），也不会有意收集他们的数据。</p>
+
+<h2>政策变更</h2>
+<p>政策有变化会更新本页顶部的日期，重要变化会在群里的更新公告里说明。</p>
+</section>
+
+<section class="card" id="en">
+<h2>What this is</h2>
+<p>"ARAM群小助手" ("Little Poro", the bot) is a League of Legends match-stats Discord bot for a private Discord community. It only runs in a few servers approved by the owner and is not open to the public. The "match helper" is a small program that members choose to install on their own PCs; it sends post-game results from the League client to the bot. Both are personal hobby projects with no ads, no fees, and no selling of data.</p>
+
+<h2>What we store</h2>
+<ul>
+  <li>Your Discord user ID and the server ID, when you link an account, use a command, or change a setting.</li>
+  <li>Your linked Riot ID (name#tag) and its PUUIDs, when you use /link or one-click linking.</li>
+  <li>Match data (champion, KDA, damage, items, runes, augments, result, duration…) for games played by linked members, from the Riot API or the match helper — including the Riot IDs and stats of the other players in the same game, since a match result contains all players.</li>
+  <li>Your preferences (language, which modes to announce, joke awards), your blame votes, and your helper's randomly generated signing key (used to verify that results really came from your helper).</li>
+  <li>Server settings set by admins (announcement channel, voice channels, language, voice).</li>
+</ul>
+<p>We do <strong>not</strong> store passwords, Discord message content, email addresses, IP addresses, or payment information.</p>
+<p><strong>One-click linking</strong> asks Discord for the <code>identify</code> scope only. The bot reads your Discord user ID once, then immediately revokes the token; nothing else is read or kept.</p>
+<p><strong>Pre-game intel</strong>: when a game starts, the helper looks up the opposing players' recent public match history through the League client and the bot posts one summary. This data is used only for that message and is <strong>not stored</strong>.</p>
+
+<h2>What the helper does on your PC</h2>
+<p>It only reads the League client's local API (match history, champion select, in-game public data), sends your finished games to an admin-only Discord channel, keeps its settings and logs in its own folder, and downloads public stats files and updates without sending any of your information.</p>
+
+<h2>Who sees the data</h2>
+<ul>
+  <li>Members of the Discord server see match announcements, /stats and leaderboards. You can turn off modes with /settings; turned-off modes are neither announced nor shown to others.</li>
+  <li>Riot Games: the bot queries the official Riot API by Riot ID.</li>
+  <li>Microsoft text-to-speech: the text of voice announcements (result, awards, champion names) is sent to generate audio.</li>
+  <li>Nothing is shared with anyone else, sold, or used for advertising.</li>
+</ul>
+
+<h2>Where and how long</h2>
+<p>Data is stored on a Google Cloud server in the United States that only the owner can access, with daily backups kept for the latest 14 copies. Match data is kept to compute long-term stats until you unlink or ask for deletion.</p>
+
+<h2>Deleting your data</h2>
+<ul>
+  <li><strong>/unlink</strong> removes your account link immediately (unlinking everything also removes your helper key); your new games will no longer be recorded or announced.</li>
+  <li>For full deletion, contact an admin in the Discord server or open an issue on <a href="https://github.com/KirinFeng/aram-helper/issues">GitHub</a>. We will delete your settings and votes and anonymize your name in stored matches; backups rotate out within 14 days.</li>
+</ul>
+
+<h2>Children</h2>
+<p>The bot is not directed to children under 13 (or Discord's minimum age in your country) and does not knowingly collect their data.</p>
+
+<h2>Changes</h2>
+<p>Changes update the date at the top of this page; important changes are announced in the server.</p>
+</section>
+
+<footer>
+ARAM群小助手 isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are trademarks or registered trademarks of Riot Games, Inc.
+</footer>
+</main>
+</body>
+</html>
