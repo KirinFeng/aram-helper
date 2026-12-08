@@ -1,20 +1,26 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-title-zh="服务条款 — ARAM群小助手" data-title-en="Terms of Service — ARAM群小助手">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>服务条款 / Terms of Service — ARAM群小助手</title>
+<title>服务条款 — ARAM群小助手</title>
 <link rel="stylesheet" href="style.css">
+<script src="lang.js"></script>
 </head>
 <body>
 <main>
 <header>
-  <h1>服务条款 / Terms of Service</h1>
-  <div class="meta">ARAM群小助手（Discord bot「小魄罗」）和配套的「对战助手」 · 最后更新 / Last updated: 2026-12-08</div>
-  <div class="lang"><a href="#zh">中文</a><a href="#en">English</a><a href="privacy.html">隐私政策 / Privacy Policy</a></div>
+  <div class="topbar">
+    <h1><span class="zh">服务条款</span><span class="en">Terms of Service</span></h1>
+    <div class="switch"><button data-l="zh" onclick="setLang('zh')">中文</button><button data-l="en" onclick="setLang('en')">English</button></div>
+  </div>
+  <div class="meta zh">ARAM群小助手（Discord bot「小魄罗」）和配套的「对战助手」 · 最后更新：2026-12-08</div>
+  <div class="meta en">ARAM群小助手 (Discord bot "Little Poro") and its companion "match helper" · Last updated: 2026-12-08</div>
+  <nav class="links zh"><a href="index.html">首页</a><a href="privacy.html">隐私政策</a></nav>
+  <nav class="links en"><a href="index.html">Home</a><a href="privacy.html">Privacy Policy</a></nav>
 </header>
 
-<section class="card" id="zh">
+<section class="card zh" id="zh">
 <h2>1. 这是什么</h2>
 <p>「ARAM群小助手」（下称小魄罗）是一个私人 Discord 群的英雄联盟战绩 bot：随机分队、roll 英雄、查出装、记录和播报对局、战绩和排行榜。「对战助手」是装在群友自己电脑上的配套小程序。两者都是个人业余项目，免费，没有广告，只在群主允许的 Discord 服务器里运行。</p>
 
@@ -46,7 +52,7 @@
 <p>有问题请在 Discord 服务器里联系管理员，或者在 <a href="https://github.com/KirinFeng/aram-helper/issues">GitHub</a> 留言。</p>
 </section>
 
-<section class="card" id="en">
+<section class="card en" id="en">
 <h2>1. What this is</h2>
 <p>"ARAM群小助手" ("Little Poro", the bot) is a League of Legends stats bot for a private Discord community: random teams, champion rolls, build lookups, match recording and announcements, stats and leaderboards. The "match helper" is a companion program that members install on their own PCs. Both are free personal hobby projects with no ads, running only in Discord servers approved by the owner.</p>
 
@@ -79,7 +85,8 @@
 </section>
 
 <footer>
-ARAM群小助手 isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are trademarks or registered trademarks of Riot Games, Inc.
+<p class="zh">ARAM群小助手 未经 Riot Games 认可，不代表 Riot Games 或任何官方参与制作、管理 Riot Games 产品的人的观点。Riot Games 及所有相关产品是 Riot Games, Inc. 的商标或注册商标。</p>
+<p>ARAM群小助手 isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are trademarks or registered trademarks of Riot Games, Inc.</p>
 </footer>
 </main>
 </body>

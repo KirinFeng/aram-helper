@@ -10,7 +10,6 @@ h1 { font-size: 28px; margin: 0 0 6px; }
 h2 { font-size: 20px; margin: 32px 0 8px; padding-top: 12px; border-top: 1px solid var(--line); }
 h3 { font-size: 17px; margin: 20px 0 6px; }
 .meta { color: var(--muted); font-size: 14px; }
-.lang { display: flex; gap: 12px; font-size: 14px; margin-top: 10px; }
 a { color: var(--accent); }
 section.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 8px 24px 20px; margin-bottom: 28px; }
 ul { padding-left: 22px; }
@@ -19,3 +18,11 @@ table { border-collapse: collapse; width: 100%; font-size: 15px; margin: 8px 0; 
 th, td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; white-space: nowrap; }
 .scroll { overflow-x: auto; }
 footer { color: var(--muted); font-size: 13px; margin-top: 36px; }
+
+/* 中英文：一次只显示一种（lang.js 给 <html> 加 lang-zh / lang-en） */
+html.lang-zh .en, html.lang-en .zh { display: none !important; }
+.topbar { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; }
+.switch { display: inline-flex; border: 1px solid var(--line); border-radius: 999px; overflow: hidden; font-size: 14px; }
+.switch button { border: 0; background: transparent; color: var(--muted); padding: 4px 14px; cursor: pointer; font: inherit; }
+html.lang-zh .switch [data-l="zh"], html.lang-en .switch [data-l="en"] { background: var(--accent); color: #fff; }
+nav.links { display: flex; gap: 14px; font-size: 14px; margin-top: 10px; }
