@@ -64,7 +64,7 @@ COMMON_DIRS = [r"C:\Riot Games\League of Legends", r"D:\Riot Games\League of Leg
 
 APP_NAME = "对战助手（ARAM群专用）"
 # 版本号：每次发新版（scripts/publish_helper.py）前加一，格式 年.月.日.第几版
-HELPER_VERSION = "2026.12.7.1"
+HELPER_VERSION = "2026.12.20.1"
 # 去哪里看有没有新版本（helper_config.json 里的 update_url 可以换掉它）
 DEFAULT_UPDATE_URL = "https://github.com/KirinFeng/aram-helper/releases/latest/download/latest.json"
 LOG_FILE = HERE / "对战助手.log"
@@ -495,7 +495,9 @@ def _stat(stats: dict, *words) -> int | None:
 
 
 def parse_eog(block: dict) -> tuple[int | None, dict, list[str]]:
-    """结算数据 → (gameId, {玩家: {"shield": 护盾}}, 带 HEAL/SHIELD 的字段名)。"""
+    """结算数据 → (gameId, {玩家: {"shield": 护盾, "heal_team": 给队友的治疗}}, 带 HEAL/SHIELD 的字段名)。
+
+    两项各自有才写进去；给队友的治疗和总治疗（含自己回的血）是两个字段，先只存数据，评分还没用它。"""
     out, keys = {}, set()
     for team in block.get("teams") or []:
         for pl in team.get("players") or []:
@@ -504,14 +506,34 @@ def parse_eog(block: dict) -> tuple[int | None, dict, list[str]]:
             shield = _stat(stats, "SHIELD", "TEAMMATE")
             if shield is None:
                 shield = _stat(stats, "SHIELD", "ALL")
-            if shield is None:
+            heal_team = _stat(stats, "HEAL", "TEAMMATE")
+            entry = {}
+            if shield is not None:
+                entry["shield"] = shield
+            if heal_team is not None:
+                entry["heal_team"] = heal_team
+            if not entry:
                 continue
             for who in (pl.get("puuid"), f"{pl.get('riotIdGameName') or pl.get('gameName') or ''}#"
                         f"{pl.get('riotIdTagLine') or pl.get('tagLine') or ''}".lower(),
                         (pl.get("summonerName") or "").lower()):
                 if who and who != "#":
-                    out[who] = {"shield": shield}
+                    out[who] = dict(entry)
     return block.get("gameId"), out, sorted(keys)
+
+
+def eog_heal_summary(block: dict) -> str:
+    """日志里记一句：这局有几个人带了「给队友的治疗」、合计多少、总治疗合计多少（核对这个字段靠不靠谱用）。"""
+    n_team = tot_team = tot_all = 0
+    for team in block.get("teams") or []:
+        for pl in team.get("players") or []:
+            stats = pl.get("stats") or {}
+            ht = _stat(stats, "HEAL", "TEAMMATE")
+            if ht is not None:
+                n_team += 1
+                tot_team += ht
+            tot_all += max(int(stats.get("totalHeal") or 0), int(stats.get("TOTAL_HEAL") or 0))
+    return f"队友治疗：{n_team} 人有数据，合计 {tot_team}，总治疗合计 {tot_all}"
 
 
 def capture_eog(lcu: "Lcu") -> str | None:
@@ -531,14 +553,15 @@ def capture_eog(lcu: "Lcu") -> str | None:
     if gid and gid not in EOG_CACHE:
         EOG_CACHE[gid] = data
         PENDING.setdefault(gid, time.monotonic())        # 马上去读这局的详情（见 send_pending）
-        log(f"记下结算页面数据（{len(data)} 人有护盾数据；字段：{'、'.join(keys) or '无'}）")
+        log(f"记下结算页面数据（{len(data)} 人有护盾数据；字段：{'、'.join(keys) or '无'}；{eog_heal_summary(block)}）")
         while len(EOG_CACHE) > 20:
             EOG_CACHE.pop(next(iter(EOG_CACHE)))
     return phase
 
 
 def add_eog(payload: dict, game_id) -> None:
-    """把结算页面记下的护盾填进要发的对局（Match-V5 的字段名 totalDamageShieldedOnTeammates）。"""
+    """把结算页面记下的护盾、给队友的治疗填进要发的对局（Match-V5 的字段名
+    totalDamageShieldedOnTeammates、totalHealsOnTeammates）。"""
     data = EOG_CACHE.get(game_id)
     if not data:
         return
@@ -547,6 +570,8 @@ def add_eog(payload: dict, game_id) -> None:
         hit = data.get(p.get("puuid")) or data.get(rid) or data.get((p.get("riotIdGameName") or "").lower())
         if hit and hit.get("shield") is not None:
             p["totalDamageShieldedOnTeammates"] = hit["shield"]
+        if hit and hit.get("heal_team") is not None:
+            p["totalHealsOnTeammates"] = hit["heal_team"]
 
 
 def to_ms(v) -> int:
